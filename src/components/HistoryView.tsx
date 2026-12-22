@@ -1,20 +1,59 @@
-import { useMemo, useState } from 'react';
-import { History, RotateCcw, Search } from 'lucide-react';
-import type { MovementType, Product, SettingsMap, StockMovement } from '../types/inventory';
-import { formatDate } from '../utils/format';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ChevronRight,
+  FileSpreadsheet,
+  FileText,
+  History,
+  Search,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
+import type {
+  HistoryFilters,
+  Product,
+  ProductGroup,
+  SettingsMap,
+  StockMovement,
+} from '../types/inventory';
+import { formatDate, formatQuantityWithUnit } from '../utils/format';
+import { exportHistoryExcel, exportHistoryPdf } from '../services/exports';
 
 interface HistoryViewProps {
   products: Product[];
+  groups: ProductGroup[];
   movements: StockMovement[];
   settings: SettingsMap;
+  filters: HistoryFilters;
+  onFiltersChange: (next: HistoryFilters) => void;
+  onSelectMovement: (movement: StockMovement) => void;
 }
 
-export function HistoryView({ products, movements, settings }: HistoryViewProps) {
-  const [productFilter, setProductFilter] = useState('all');
-  const [typeFilter, setTypeFilter] = useState<'all' | MovementType>('all');
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
-  const [search, setSearch] = useState('');
+export function HistoryView({
+  products,
+  groups,
+  movements,
+  settings,
+  filters,
+  onFiltersChange,
+  onSelectMovement,
+}: HistoryViewProps) {
+  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
+  const [exporting, setExporting] = useState<'excel' | 'pdf' | null>(null);
+  const [exportNotice, setExportNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!filterSheetOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFilterSheetOpen(false);
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [filterSheetOpen]);
+
+  const productMap = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
+  const groupMap = useMemo(() => new Map(groups.map((g) => [g.id, g.name])), [groups]);
 
   const productOptions = useMemo(
     () => [...products].sort((a, b) => a.name.localeCompare(b.name)),
@@ -22,13 +61,35 @@ export function HistoryView({ products, movements, settings }: HistoryViewProps)
   );
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = filters.search.trim().toLowerCase();
+    const deptQ = filters.department.trim().toLowerCase();
+    const personQ = filters.person.trim().toLowerCase();
+    const refQ = filters.reference.trim().toLowerCase();
+
     return [...movements]
       .filter((m) => {
-        if (productFilter !== 'all' && m.productId !== productFilter) return false;
-        if (typeFilter !== 'all' && m.type !== typeFilter) return false;
-        if (dateFrom && m.date < dateFrom) return false;
-        if (dateTo && m.date > dateTo) return false;
+        const product = productMap.get(m.productId);
+        if (filters.productId !== 'all' && m.productId !== filters.productId) return false;
+        if (filters.groupId === 'ungrouped' && product?.groupId) return false;
+        if (
+          filters.groupId !== 'all' &&
+          filters.groupId !== 'ungrouped' &&
+          product?.groupId !== filters.groupId
+        ) {
+          return false;
+        }
+        if (filters.type !== 'all' && m.type !== filters.type) return false;
+        if (filters.dateFrom && m.date < filters.dateFrom) return false;
+        if (filters.dateTo && m.date > filters.dateTo) return false;
+
+        if (deptQ) {
+          const inDept = (m.department ?? '').toLowerCase().includes(deptQ);
+          const inParty = m.type === 'receive' && m.party.toLowerCase().includes(deptQ);
+          if (!inDept && !inParty) return false;
+        }
+        if (personQ && !m.party.toLowerCase().includes(personQ)) return false;
+        if (refQ && !(m.referenceNumber ?? '').toLowerCase().includes(refQ)) return false;
+
         if (!q) return true;
         return (
           m.txId.toLowerCase().includes(q) ||
@@ -42,7 +103,7 @@ export function HistoryView({ products, movements, settings }: HistoryViewProps)
         );
       })
       .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
-  }, [movements, productFilter, typeFilter, dateFrom, dateTo, search]);
+  }, [movements, filters, productMap]);
 
   const totals = useMemo(() => {
     let received = 0;
@@ -54,124 +115,257 @@ export function HistoryView({ products, movements, settings }: HistoryViewProps)
     return { received, issued };
   }, [filtered]);
 
-  const hasFilters =
-    productFilter !== 'all' || typeFilter !== 'all' || dateFrom !== '' || dateTo !== '' || search !== '';
+  const activeFilterBadges = useMemo(() => {
+    const badges: Array<{ key: string; label: string; onClear: () => void }> = [];
+    if (filters.type !== 'all') {
+      badges.push({
+        key: 'type',
+        label: filters.type === 'receive' ? 'Received only' : 'Issued only',
+        onClear: () => onFiltersChange({ ...filters, type: 'all' }),
+      });
+    }
+    if (filters.productId !== 'all') {
+      const p = productMap.get(filters.productId);
+      badges.push({
+        key: 'product',
+        label: `Product: ${p?.code ?? 'Selected'}`,
+        onClear: () => onFiltersChange({ ...filters, productId: 'all' }),
+      });
+    }
+    if (filters.groupId !== 'all') {
+      const label =
+        filters.groupId === 'ungrouped'
+          ? 'Ungrouped'
+          : (groupMap.get(filters.groupId) ?? 'Group');
+      badges.push({
+        key: 'group',
+        label: `Group: ${label}`,
+        onClear: () => onFiltersChange({ ...filters, groupId: 'all' }),
+      });
+    }
+    if (filters.dateFrom || filters.dateTo) {
+      badges.push({
+        key: 'dates',
+        label: `${filters.dateFrom || 'Start'} → ${filters.dateTo || 'Today'}`,
+        onClear: () => onFiltersChange({ ...filters, dateFrom: '', dateTo: '' }),
+      });
+    }
+    if (filters.department.trim()) {
+      badges.push({
+        key: 'department',
+        label: `Dept: ${filters.department.trim()}`,
+        onClear: () => onFiltersChange({ ...filters, department: '' }),
+      });
+    }
+    if (filters.person.trim()) {
+      badges.push({
+        key: 'person',
+        label: `Party: ${filters.person.trim()}`,
+        onClear: () => onFiltersChange({ ...filters, person: '' }),
+      });
+    }
+    if (filters.reference.trim()) {
+      badges.push({
+        key: 'reference',
+        label: `Ref: ${filters.reference.trim()}`,
+        onClear: () => onFiltersChange({ ...filters, reference: '' }),
+      });
+    }
+    return badges;
+  }, [filters, productMap, groupMap, onFiltersChange]);
 
-  const resetFilters = () => {
-    setProductFilter('all');
-    setTypeFilter('all');
-    setDateFrom('');
-    setDateTo('');
-    setSearch('');
+  const clearAllFilters = () => {
+    onFiltersChange({
+      search: '',
+      productId: 'all',
+      groupId: 'all',
+      type: 'all',
+      dateFrom: '',
+      dateTo: '',
+      department: '',
+      person: '',
+      reference: '',
+    });
+  };
+
+  const buildReportMeta = () => {
+    const dateRangeLabel =
+      filters.dateFrom || filters.dateTo
+        ? `${filters.dateFrom || 'Earliest'} to ${filters.dateTo || 'Latest'}`
+        : 'All dates';
+    const parts: string[] = [];
+    if (filters.search.trim()) parts.push(`Search="${filters.search.trim()}"`);
+    for (const b of activeFilterBadges) {
+      if (b.key !== 'dates') parts.push(b.label);
+    }
+    return {
+      dateRangeLabel,
+      appliedFiltersLabel: parts.length > 0 ? parts.join(' · ') : 'None (full history)',
+      totalReceived: totals.received,
+      totalIssued: totals.issued,
+    };
+  };
+
+  const handleExportExcel = async () => {
+    setExporting('excel');
+    setExportNotice(null);
+    try {
+      const res = await exportHistoryExcel(
+        filtered,
+        products,
+        groups,
+        buildReportMeta(),
+        settings.organizationName,
+        settings.dateFormat,
+      );
+      setExportNotice({ tone: 'ok', text: res.message });
+    } catch (err) {
+      setExportNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Unable to export Excel report.',
+      });
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const handleExportPdf = async () => {
+    setExporting('pdf');
+    setExportNotice(null);
+    try {
+      const res = await exportHistoryPdf(
+        filtered,
+        products,
+        groups,
+        buildReportMeta(),
+        settings.organizationName,
+        settings.dateFormat,
+      );
+      setExportNotice({ tone: 'ok', text: res.message });
+    } catch (err) {
+      setExportNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Unable to export PDF report.',
+      });
+    } finally {
+      setExporting(null);
+    }
   };
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+    <div className="space-y-4">
+      {/* Header + Export buttons */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h2 className="text-xl font-semibold tracking-tight text-slate-900">
+          <h2 className="text-lg sm:text-xl font-semibold tracking-tight text-slate-900">
             Movement history
           </h2>
-          <p className="mt-0.5 text-sm text-slate-500 tabular-nums">
-            {filtered.length} {filtered.length === 1 ? 'record' : 'records'} shown ·{' '}
-            <span className="text-emerald-700 font-medium">+{totals.received} received</span> ·{' '}
-            <span className="text-red-700 font-medium">-{totals.issued} issued</span>
+          <p className="text-xs sm:text-sm text-slate-500 tabular-nums">
+            {filtered.length} {filtered.length === 1 ? 'record' : 'records'} ·{' '}
+            <span className="text-emerald-700 font-medium">+{totals.received} in</span> ·{' '}
+            <span className="text-red-700 font-medium">-{totals.issued} out</span>
           </p>
         </div>
-        {hasFilters && (
+
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={resetFilters}
-            className="min-h-[38px] px-3 flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap self-start sm:self-auto"
+            disabled={exporting !== null || filtered.length === 0}
+            onClick={() => void handleExportExcel()}
+            className="min-h-[40px] px-3 inline-flex items-center gap-1.5 text-xs font-medium text-emerald-800 bg-white border border-emerald-200 rounded-lg hover:bg-emerald-50 disabled:opacity-50 whitespace-nowrap"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Clear filters</span>
+            <FileSpreadsheet className="w-4 h-4 shrink-0" />
+            <span>{exporting === 'excel' ? 'Exporting...' : 'Excel'}</span>
           </button>
-        )}
+          <button
+            type="button"
+            disabled={exporting !== null || filtered.length === 0}
+            onClick={() => void handleExportPdf()}
+            className="min-h-[40px] px-3 inline-flex items-center gap-1.5 text-xs font-medium text-[#0F2942] bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+          >
+            <FileText className="w-4 h-4 shrink-0" />
+            <span>{exporting === 'pdf' ? 'Exporting...' : 'PDF'}</span>
+          </button>
+        </div>
       </div>
 
-      {/* Filters */}
-      <section aria-label="Movement history filters" className="border border-slate-200 rounded-xl p-4 bg-[#F8FAFC] space-y-3">
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-          <div className="md:col-span-5 relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search ID, supplier, recipient, ref..."
-              aria-label="Search transactions"
-              className="w-full min-h-[42px] pl-9 pr-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400"
-            />
-          </div>
+      {exportNotice && (
+        <div
+          className={`px-3.5 py-2.5 text-xs rounded-lg border flex items-center justify-between gap-2 ${
+            exportNotice.tone === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-red-50 border-red-200 text-red-800'
+          }`}
+          role={exportNotice.tone === 'error' ? 'alert' : 'status'}
+        >
+          <span>{exportNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setExportNotice(null)}
+            className="text-current opacity-70 hover:opacity-100"
+            aria-label="Dismiss notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
-          <div className="md:col-span-4">
-            <select
-              value={productFilter}
-              onChange={(e) => setProductFilter(e.target.value)}
-              aria-label="Filter by product"
-              className="w-full min-h-[42px] px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"
+      {/* Compact Search + Overlay Filter Trigger */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1 min-w-0">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={filters.search}
+            onChange={(e) => onFiltersChange({ ...filters, search: e.target.value })}
+            placeholder="Search ID, product, party, ref..."
+            aria-label="Search transactions"
+            className="w-full min-h-[44px] pl-9 pr-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => setFilterSheetOpen(true)}
+          className={`min-h-[44px] px-3.5 inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium rounded-lg border whitespace-nowrap shrink-0 transition-colors ${
+            activeFilterBadges.length > 0
+              ? 'bg-[#0F2942] text-white border-[#0F2942]'
+              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+          }`}
+          aria-label="Open history filters"
+        >
+          <SlidersHorizontal className="w-4 h-4" />
+          <span>Filters</span>
+          {activeFilterBadges.length > 0 && (
+            <span className="ml-0.5 font-mono text-xs tabular-nums">
+              ({activeFilterBadges.length})
+            </span>
+          )}
+        </button>
+      </div>
+
+      {/* Active Filter Indicators */}
+      {activeFilterBadges.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          {activeFilterBadges.map((b) => (
+            <button
+              key={b.key}
+              type="button"
+              onClick={b.onClear}
+              className="min-h-[32px] pl-2.5 pr-1.5 inline-flex items-center gap-1 text-xs font-medium text-[#0F2942] bg-[#F0F5FA] border border-slate-200 rounded-full hover:bg-slate-200/70"
             >
-              <option value="all">All products</option>
-              {productOptions.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.code})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="md:col-span-3 flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'receive', label: 'Received' },
-                { id: 'issue', label: 'Issued' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setTypeFilter(opt.id)}
-                className={`flex-1 min-h-[34px] px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                  typeFilter === opt.id
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+              <span>{b.label}</span>
+              <X className="w-3.5 h-3.5 text-slate-500" />
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={clearAllFilters}
+            className="text-xs font-medium text-slate-600 hover:text-slate-900 underline px-1"
+          >
+            Clear all
+          </button>
         </div>
-
-        <div className="grid grid-cols-2 sm:flex sm:items-center gap-3">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2">
-            <label htmlFor="hist-from" className="text-xs font-medium text-slate-600 whitespace-nowrap">
-              From
-            </label>
-            <input
-              id="hist-from"
-              type="date"
-              value={dateFrom}
-              onChange={(e) => setDateFrom(e.target.value)}
-              className="min-h-[40px] px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-mono text-xs text-slate-900"
-            />
-          </div>
-          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2">
-            <label htmlFor="hist-to" className="text-xs font-medium text-slate-600 whitespace-nowrap">
-              To
-            </label>
-            <input
-              id="hist-to"
-              type="date"
-              value={dateTo}
-              onChange={(e) => setDateTo(e.target.value)}
-              className="min-h-[40px] px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-mono text-xs text-slate-900"
-            />
-          </div>
-        </div>
-      </section>
+      )}
 
       {/* Ledger */}
       {filtered.length === 0 ? (
@@ -180,49 +374,69 @@ export function HistoryView({ products, movements, settings }: HistoryViewProps)
           <p className="mt-2.5 text-sm font-medium text-slate-800">
             {movements.length === 0 ? 'No movement history yet' : 'No transactions match these filters'}
           </p>
-          <p className="mt-1 text-sm text-slate-500">
+          <p className="mt-1 text-xs sm:text-sm text-slate-500">
             {movements.length === 0
               ? 'Incoming receptions and outgoing issuances will appear here permanently.'
-              : 'Clear or adjust the product, type, or date filters to view more records.'}
+              : 'Clear or adjust the filters to view more records.'}
           </p>
+          {(activeFilterBadges.length > 0 || filters.search.trim().length > 0) && (
+            <button
+              type="button"
+              onClick={clearAllFilters}
+              className="mt-4 min-h-[40px] px-4 text-xs font-medium text-[#0F2942] bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+            >
+              Clear filters
+            </button>
+          )}
         </div>
       ) : (
         <>
-          {/* Desktop Table */}
+          {/* Desktop Table (clickable rows open MovementDetailModal) */}
           <div className="hidden lg:block border border-slate-200 rounded-xl overflow-hidden bg-white">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 bg-[#F8FAFC] text-xs font-semibold text-slate-600">
+                    <th className="py-3 px-4">Date</th>
                     <th className="py-3 px-3">Transaction ID</th>
-                    <th className="py-3 px-3">Date</th>
                     <th className="py-3 px-3">Product</th>
                     <th className="py-3 px-3">Type</th>
-                    <th className="py-3 px-3 text-right">Qty</th>
-                    <th className="py-3 px-3 text-right">Prev</th>
-                    <th className="py-3 px-3 text-right">New</th>
+                    <th className="py-3 px-3 text-right">Quantity</th>
+                    <th className="py-3 px-3 text-right">Balance</th>
                     <th className="py-3 px-3">Supplier / recipient</th>
                     <th className="py-3 px-3">Ref / printer</th>
-                    <th className="py-3 px-3">Remarks</th>
+                    <th className="py-3 px-3" aria-label="Details" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-xs">
                   {filtered.map((m) => {
                     const isReceive = m.type === 'receive';
+                    const product = productMap.get(m.productId);
+                    const unit = product?.unit ?? 'cartridge';
                     return (
-                      <tr key={m.id} className="hover:bg-slate-50/70 transition-colors">
+                      <tr
+                        key={m.id}
+                        onClick={() => onSelectMovement(m)}
+                        className="hover:bg-slate-50 cursor-pointer transition-colors"
+                      >
+                        <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                          {formatDate(m.date, settings.dateFormat)}
+                        </td>
                         <td className="py-3 px-3 font-mono text-slate-700 whitespace-nowrap">
                           {m.txId}
                         </td>
-                        <td className="py-3 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                          {formatDate(m.date, settings.dateFormat)}
-                        </td>
-                        <td className="py-3 px-3 max-w-[200px]">
+                        <td className="py-3 px-3 max-w-[220px]">
                           <p className="font-medium text-slate-900 truncate">{m.productName}</p>
                           <p className="font-mono text-[11px] text-slate-500">{m.productCode}</p>
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
-                          <span className={isReceive ? 'font-semibold text-emerald-700' : 'font-semibold text-red-700'}>
+                          <span
+                            className={
+                              isReceive
+                                ? 'font-semibold text-emerald-700'
+                                : 'font-semibold text-red-700'
+                            }
+                          >
                             {isReceive ? 'Received' : 'Issued'}
                           </span>
                         </td>
@@ -232,13 +446,10 @@ export function HistoryView({ products, movements, settings }: HistoryViewProps)
                           }`}
                         >
                           {isReceive ? '+' : '-'}
-                          {m.quantity}
+                          {formatQuantityWithUnit(m.quantity, unit)}
                         </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-500">
-                          {m.previousBalance}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900">
-                          {m.newBalance}
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                          {m.previousBalance} → <span className="font-semibold text-slate-900">{m.newBalance}</span>
                         </td>
                         <td className="py-3 px-3 max-w-[160px]">
                           <p className="text-slate-800 truncate">{m.party}</p>
@@ -246,11 +457,11 @@ export function HistoryView({ products, movements, settings }: HistoryViewProps)
                             <p className="text-[11px] text-slate-500 truncate">{m.department}</p>
                           )}
                         </td>
-                        <td className="py-3 px-3 max-w-[140px] text-slate-600 truncate">
+                        <td className="py-3 px-3 max-w-[150px] text-slate-600 truncate">
                           {isReceive ? m.referenceNumber || '—' : m.printerModel || '—'}
                         </td>
-                        <td className="py-3 px-3 max-w-[160px] text-slate-500 truncate">
-                          {m.remarks || '—'}
+                        <td className="py-3 px-3 text-right text-slate-400">
+                          <ChevronRight className="w-4 h-4 inline" />
                         </td>
                       </tr>
                     );
@@ -260,70 +471,249 @@ export function HistoryView({ products, movements, settings }: HistoryViewProps)
             </div>
           </div>
 
-          {/* Mobile / Tablet Card Ledger */}
-          <div className="lg:hidden space-y-3">
+          {/* Streamlined Mobile / Tablet Cards (tap any card to open MovementDetailModal) */}
+          <div className="lg:hidden space-y-2">
             {filtered.map((m) => {
               const isReceive = m.type === 'receive';
+              const product = productMap.get(m.productId);
+              const unit = product?.unit ?? 'cartridge';
               return (
-                <article key={m.id} className="border border-slate-200 rounded-xl p-4 bg-white space-y-2.5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-slate-900 truncate">
-                        {m.productName}
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onSelectMovement(m)}
+                  className="w-full text-left border border-slate-200 rounded-xl px-3.5 py-3 bg-white hover:bg-slate-50 active:scale-[0.99] transition-all flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-900 truncate">
+                      {m.productName}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500 truncate">
+                      <span
+                        className={
+                          isReceive ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'
+                        }
+                      >
+                        {isReceive ? 'Received' : 'Issued'}
+                      </span>
+                      <span> · </span>
+                      <span className="tabular-nums">{formatDate(m.date, settings.dateFormat)}</span>
+                      <span> · </span>
+                      <span>{m.department || m.party}</span>
+                    </p>
+                    {m.referenceNumber ? (
+                      <p className="mt-0.5 text-[11px] font-mono text-slate-500 truncate">
+                        Ref: {m.referenceNumber}
                       </p>
-                      <p className="mt-0.5 text-xs text-slate-500">
-                        <span className={isReceive ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
-                          {isReceive ? 'Received' : 'Issued'}
-                        </span>
-                        <span aria-hidden="true"> · </span>
-                        <span className="font-mono tabular-nums">{formatDate(m.date, settings.dateFormat)}</span>
-                      </p>
-                    </div>
-                    <div className="text-right shrink-0">
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="text-right">
                       <p
-                        className={`text-base font-semibold font-mono tabular-nums leading-none ${
+                        className={`text-sm font-semibold font-mono tabular-nums whitespace-nowrap ${
                           isReceive ? 'text-emerald-700' : 'text-red-700'
                         }`}
                       >
                         {isReceive ? '+' : '-'}
-                        {m.quantity}
+                        {formatQuantityWithUnit(m.quantity, unit)}
                       </p>
-                      <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
+                      <p className="text-[11px] text-slate-500 font-mono tabular-nums">
                         {m.previousBalance} → {m.newBalance}
                       </p>
                     </div>
+                    <ChevronRight className="w-4 h-4 text-slate-400" />
                   </div>
-
-                  <div className="pt-2.5 border-t border-slate-100 text-xs text-slate-600 space-y-1">
-                    <p>
-                      <span className="text-slate-500">{isReceive ? 'Supplier:' : 'Recipient:'}</span>{' '}
-                      <span className="text-slate-800 font-medium">{m.party}</span>
-                      {m.department ? ` · ${m.department}` : ''}
-                    </p>
-                    {(m.referenceNumber || m.printerModel) && (
-                      <p>
-                        <span className="text-slate-500">
-                          {isReceive ? 'Reference:' : 'Printer:'}
-                        </span>{' '}
-                        <span className={isReceive ? 'font-mono text-slate-800' : 'text-slate-800'}>
-                          {isReceive ? m.referenceNumber : m.printerModel}
-                        </span>
-                      </p>
-                    )}
-                    {m.remarks && (
-                      <p>
-                        <span className="text-slate-500">Remarks:</span> {m.remarks}
-                      </p>
-                    )}
-                    <p className="pt-0.5 font-mono text-[11px] text-slate-500">
-                      {m.txId} · {m.productCode}
-                    </p>
-                  </div>
-                </article>
+                </button>
               );
             })}
           </div>
         </>
+      )}
+
+      {/* Overlay Advanced History Filter Sheet */}
+      {filterSheetOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 animate-ink-backdrop sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="history-filters-title"
+          onClick={() => setFilterSheetOpen(false)}
+        >
+          <div
+            className="w-full sm:max-w-lg max-h-[90vh] bg-white rounded-t-2xl sm:rounded-xl border border-slate-200 flex flex-col animate-ink-sheet pb-safe overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+              <h2 id="history-filters-title" className="text-base font-semibold text-slate-900">
+                Filter movement history
+              </h2>
+              <button
+                type="button"
+                onClick={() => setFilterSheetOpen(false)}
+                className="min-h-[40px] min-w-[40px] -mr-2 flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg"
+                aria-label="Close filters"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              <div>
+                <p className="text-xs font-semibold text-slate-700 mb-2">Movement type</p>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'receive', label: 'Received' },
+                      { id: 'issue', label: 'Issued' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onFiltersChange({ ...filters, type: opt.id })}
+                      className={`min-h-[40px] px-2 text-xs font-medium rounded-lg border transition-colors ${
+                        filters.type === opt.id
+                          ? 'bg-[#0F2942] text-white border-[#0F2942]'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="hf-product" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Product
+                  </label>
+                  <select
+                    id="hf-product"
+                    value={filters.productId}
+                    onChange={(e) => onFiltersChange({ ...filters, productId: e.target.value })}
+                    className="w-full min-h-[42px] px-3 border border-slate-300 rounded-lg bg-white text-slate-900"
+                  >
+                    <option value="all">All products</option>
+                    {productOptions.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="hf-group" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Group
+                  </label>
+                  <select
+                    id="hf-group"
+                    value={filters.groupId}
+                    onChange={(e) => onFiltersChange({ ...filters, groupId: e.target.value })}
+                    className="w-full min-h-[42px] px-3 border border-slate-300 rounded-lg bg-white text-slate-900"
+                  >
+                    <option value="all">All groups</option>
+                    <option value="ungrouped">Ungrouped only</option>
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="hf-from" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    From date
+                  </label>
+                  <input
+                    id="hf-from"
+                    type="date"
+                    value={filters.dateFrom}
+                    onChange={(e) => onFiltersChange({ ...filters, dateFrom: e.target.value })}
+                    className="w-full min-h-[42px] px-2.5 border border-slate-300 rounded-lg bg-white font-mono text-xs text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="hf-to" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    To date
+                  </label>
+                  <input
+                    id="hf-to"
+                    type="date"
+                    value={filters.dateTo}
+                    onChange={(e) => onFiltersChange({ ...filters, dateTo: e.target.value })}
+                    className="w-full min-h-[42px] px-2.5 border border-slate-300 rounded-lg bg-white font-mono text-xs text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="hf-dept" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Department
+                  </label>
+                  <input
+                    id="hf-dept"
+                    type="text"
+                    value={filters.department}
+                    onChange={(e) => onFiltersChange({ ...filters, department: e.target.value })}
+                    placeholder="e.g. HR, Credits..."
+                    className="w-full min-h-[42px] px-3 border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="hf-person" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Supplier / recipient
+                  </label>
+                  <input
+                    id="hf-person"
+                    type="text"
+                    value={filters.person}
+                    onChange={(e) => onFiltersChange({ ...filters, person: e.target.value })}
+                    placeholder="Name or supplier..."
+                    className="w-full min-h-[42px] px-3 border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="hf-ref" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Reference number
+                </label>
+                <input
+                  id="hf-ref"
+                  type="text"
+                  value={filters.reference}
+                  onChange={(e) => onFiltersChange({ ...filters, reference: e.target.value })}
+                  placeholder="e.g. OPENING, PO-1024..."
+                  className="w-full min-h-[42px] px-3 border border-slate-300 rounded-lg bg-white font-mono text-slate-900 placeholder:text-slate-400"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 flex items-center justify-between gap-2.5 bg-[#F8FAFC] shrink-0">
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="min-h-[42px] px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterSheetOpen(false)}
+                className="min-h-[42px] px-5 text-sm font-semibold text-white bg-[#0F2942] hover:bg-[#173A5C] rounded-lg"
+              >
+                Show {filtered.length} {filtered.length === 1 ? 'record' : 'records'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

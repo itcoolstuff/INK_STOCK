@@ -4,6 +4,7 @@ import type {
   DbMeta,
   IssueStockInput,
   Product,
+  ProductGroup,
   ProductInput,
   ReceiveStockInput,
   SettingsMap,
@@ -13,8 +14,8 @@ import { generateId, generateTransactionId } from '../utils/id';
 import { getTodayLocal } from '../utils/format';
 
 export const DB_NAME = 'PrinterInkStockManagerDB';
-export const CURRENT_SCHEMA_VERSION = 1;
-export const APP_VERSION = '1.0.0';
+export const CURRENT_SCHEMA_VERSION = 2;
+export const APP_VERSION = '2.0.0';
 export const APP_ID = 'com.inkstock.manager';
 export const APP_NAME = 'Printer Ink Stock Manager';
 
@@ -28,6 +29,7 @@ export const DEFAULT_SETTINGS: SettingsMap = {
 export class PrinterInkStockDB extends Dexie {
   products!: Table<Product, string>;
   movements!: Table<StockMovement, string>;
+  groups!: Table<ProductGroup, string>;
   settings!: Table<AppSettings, string>;
   meta!: Table<DbMeta, string>;
 
@@ -35,9 +37,7 @@ export class PrinterInkStockDB extends Dexie {
     super(DB_NAME);
 
     /**
-     * Schema Version 1
-     * Future schema changes should add a new `this.version(2).stores({...}).upgrade(tx => {...})`
-     * block below rather than modifying version 1, preserving existing user records.
+     * Schema Version 1 (preserved verbatim for seamless upgrades)
      */
     this.version(1).stores({
       products: 'id, &code, name, inkType, color, compatiblePrinter, active, currentQuantity, minStockThreshold, updatedAt',
@@ -45,6 +45,23 @@ export class PrinterInkStockDB extends Dexie {
       settings: 'key',
       meta: 'key',
     });
+
+    /**
+     * Schema Version 2
+     * Adds optional flexible `groups` table and indexes `groupId` on `products`.
+     * Existing v1 products and movements are preserved untouched with `groupId` unset.
+     */
+    this.version(2)
+      .stores({
+        products: 'id, &code, name, inkType, color, compatiblePrinter, groupId, active, currentQuantity, minStockThreshold, updatedAt',
+        movements: 'id, &txId, &clientRequestId, productId, type, date, createdAt, referenceNumber, party',
+        groups: 'id, &name, sortOrder, updatedAt',
+        settings: 'key',
+        meta: 'key',
+      })
+      .upgrade(() => {
+        // Non-destructive: do not force existing products into categories.
+      });
   }
 }
 
@@ -689,6 +706,7 @@ export async function createProduct(input: ProductInput): Promise<Product> {
 
   const now = new Date().toISOString();
   const today = getTodayLocal();
+  const normalizedGroupId = input.groupId?.trim() || undefined;
   const product: Product = {
     id: generateId(),
     name,
@@ -700,6 +718,7 @@ export async function createProduct(input: ProductInput): Promise<Product> {
     currentQuantity: initialQuantity,
     minStockThreshold,
     description: input.description?.trim() || '',
+    groupId: normalizedGroupId,
     active: true,
     createdAt: now,
     updatedAt: now,
@@ -766,6 +785,7 @@ export async function updateProduct(
       throw new Error(`Another product already uses code "${code}" (${duplicate.name}).`);
     }
 
+    const normalizedGroupId = input.groupId?.trim() || undefined;
     const updated: Product = {
       ...existing,
       name,
@@ -776,11 +796,82 @@ export async function updateProduct(
       unit,
       minStockThreshold,
       description: input.description?.trim() || '',
+      groupId: normalizedGroupId,
       updatedAt: new Date().toISOString(),
     };
 
     await db.products.put(updated);
     return updated;
+  });
+}
+
+/**
+ * Group / Category CRUD helpers (optional organization; never alters stock quantities).
+ */
+export async function createGroup(nameRaw: string, descriptionRaw?: string): Promise<ProductGroup> {
+  const name = nameRaw.trim();
+  if (!name) throw new Error('Group name is required.');
+
+  const now = new Date().toISOString();
+  return db.transaction('rw', [db.groups], async () => {
+    const existing = await db.groups.where('name').equalsIgnoreCase(name).first();
+    if (existing) {
+      throw new Error(`A group named "${existing.name}" already exists.`);
+    }
+    const count = await db.groups.count();
+    const group: ProductGroup = {
+      id: generateId(),
+      name,
+      description: descriptionRaw?.trim() || '',
+      sortOrder: count,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await db.groups.add(group);
+    return group;
+  });
+}
+
+export async function updateGroup(
+  groupId: string,
+  nameRaw: string,
+  descriptionRaw?: string,
+): Promise<ProductGroup> {
+  const name = nameRaw.trim();
+  if (!name) throw new Error('Group name is required.');
+
+  return db.transaction('rw', [db.groups], async () => {
+    const existing = await db.groups.get(groupId);
+    if (!existing) throw new Error('Group not found.');
+
+    const duplicate = await db.groups.where('name').equalsIgnoreCase(name).first();
+    if (duplicate && duplicate.id !== groupId) {
+      throw new Error(`Another group is already named "${duplicate.name}".`);
+    }
+
+    const updated: ProductGroup = {
+      ...existing,
+      name,
+      description: descriptionRaw?.trim() || '',
+      updatedAt: new Date().toISOString(),
+    };
+    await db.groups.put(updated);
+    return updated;
+  });
+}
+
+export async function deleteGroup(groupId: string): Promise<number> {
+  const now = new Date().toISOString();
+  return db.transaction('rw', [db.groups, db.products], async () => {
+    const existing = await db.groups.get(groupId);
+    if (!existing) throw new Error('Group not found.');
+
+    const assigned = await db.products.filter((p) => p.groupId === groupId).toArray();
+    for (const product of assigned) {
+      await db.products.update(product.id, { groupId: undefined, updatedAt: now });
+    }
+    await db.groups.delete(groupId);
+    return assigned.length;
   });
 }
 
@@ -1010,9 +1101,10 @@ export async function saveSettings(next: SettingsMap): Promise<void> {
  */
 export async function clearInventoryData(): Promise<void> {
   const now = new Date().toISOString();
-  await db.transaction('rw', [db.products, db.movements, db.meta], async () => {
+  await db.transaction('rw', [db.products, db.movements, db.groups, db.meta], async () => {
     await db.movements.clear();
     await db.products.clear();
+    await db.groups.clear();
     await db.meta.put({ key: 'demoLoaded', value: 'false', updatedAt: now });
     await db.meta.put({ key: 'lastClearedAt', value: now, updatedAt: now });
   });

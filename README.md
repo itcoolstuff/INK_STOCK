@@ -5,12 +5,13 @@ Offline-first, Android-compatible inventory application for tracking printer ink
 ## Features
 
 - **Offline-first storage:** IndexedDB managed by Dexie.js. No Firebase, Supabase, external API, or internet connection required.
-- **Dashboard:** Shows registered ink products, total available stock, low-stock and out-of-stock counts, monthly received/issued totals, reorder attention list, recent movements, and quick access to Receive/Issue stock.
-- **Inventory management:** Add, edit, and deactivate/reactivate products (name, code/reference, ink type, color, compatible printer model, unit, quantity, minimum threshold, optional description). Products with history are never permanently deleted.
+- **Welcome screen:** Clean blue-and-white entry screen with centered `IT-PHIFA` profile bubble transitioning smoothly to the Dashboard (can be reopened anytime from the menu/settings without losing data).
+- **Dashboard:** Compact mobile KPI cards (with clickable **Low stock** and **Out of stock** cards opening a full requisition modal with Excel/PDF export), weekly (Mon–Sun) & monthly supply monitoring with period comparisons, most issued products, recent movements, and quick access to Receive/Issue stock.
+- **Inventory management:** Add, edit, and deactivate/reactivate products (name, code/reference, ink type, color, optional group, compatible printer model, unit, quantity, minimum threshold, optional description). Manage optional custom groups/categories and filter via overlay sheets. Products with history are never permanently deleted.
 - **Stock reception:** Transaction-safe incoming stock entry recording previous and new balances, supplier/requisition department, reference number, and remarks.
 - **Stock issuance:** Validates available stock atomically inside the database transaction, rejects insufficient stock requests, deducts units, and records recipient, department, printer model, and remarks.
-- **Movement history:** Permanent audit ledger with transaction ID, date, product, type, quantity, previous/new balance, supplier/recipient, reference/printer, and remarks. Includes product, transaction-type, date-range, and search filters.
-- **JSON backup and restoration:** Full export/import with schema validation, confirmation preview, and **Replace** or **Merge** modes executed inside atomic IndexedDB transactions. On Android, export uses Capacitor Filesystem + native Share sheet (with fallback to `Documents/`).
+- **Movement history:** Permanent audit ledger with clickable rows opening a complete transaction detail modal, overlay filters (type, product, group, date range, department, supplier/recipient, reference number, search), and offline **Excel (`.xlsx`)** / **PDF (`.pdf`)** exports honoring active filters.
+- **JSON backup and restoration (v1 & v2):** Full export/import with schema validation, duplicate preview, file size info, verified post-restore counts, and **Replace** or **Merge** modes executed inside atomic IndexedDB transactions. Accepts legacy v1 backups without `groups`. On Android, exports use Capacitor Filesystem + native Share sheet (with fallback to `Documents/`).
 - **Android UX:** Responsive layout, touch-friendly controls (44px+ hit targets), safe-area insets, status bar integration, keyboard resize handling, and native hardware back button navigation.
 
 ---
@@ -39,11 +40,13 @@ npm run cap:open   # Open the native Android project in Android Studio
 
 ## Database Architecture
 
-The application uses **Dexie.js** with IndexedDB (`PrinterInkStockManagerDB`, schema version `1`). No primary inventory data is stored in `localStorage`.
+The application uses **Dexie.js** with IndexedDB (`PrinterInkStockManagerDB`, schema version `2`). No primary inventory data is stored in `localStorage`.
 
 Tables:
-- **`products`** (`id`, `&code`, `name`, `inkType`, `color`, `compatiblePrinter`, `active`, `currentQuantity`, `minStockThreshold`, `updatedAt`)
-  - Stable UUID primary key (`id`) and unique cartridge reference index (`&code`).
+- **`groups`** (`id`, `&name`, `sortOrder`, `updatedAt`) *(added in schema v2)*
+  - Optional user-defined categories/groups for organizing cartridges. Existing products are never forced into groups during migration.
+- **`products`** (`id`, `&code`, `name`, `inkType`, `color`, `compatiblePrinter`, `groupId`, `active`, `currentQuantity`, `minStockThreshold`, `updatedAt`)
+  - Stable UUID primary key (`id`), unique cartridge reference index (`&code`), and optional indexed `groupId`.
 - **`movements`** (`id`, `&txId`, `&clientRequestId`, `productId`, `type`, `date`, `createdAt`, `referenceNumber`, `party`)
   - Immutable historical record for every reception and issuance.
   - Unique `txId` (e.g., `RCV-20261222-A4F9C2`) and unique `clientRequestId` prevent duplicate submissions from accidental double-taps.
@@ -56,7 +59,7 @@ Tables:
 - All stock updates run inside atomic Dexie `rw` transactions spanning `products` and `movements`.
 - Opening quantities entered when creating a product generate a corresponding `OPENING` reception movement so on-hand stock always matches transaction history.
 - Stock cannot go negative: issuance verifies available stock inside the transaction right before deducting.
-- Future schema changes should add a new `this.version(2).stores(...).upgrade(...)` block in `src/db/database.ts` without modifying version `1` so existing data migrates safely.
+- Schema version `1` is preserved verbatim and upgraded non-destructively to version `2`. Future schema changes should add a new `this.version(3).stores(...).upgrade(...)` block in `src/db/database.ts`.
 
 ---
 
@@ -66,17 +69,17 @@ Open **Backup & Settings** in the app:
 
 ### Export
 - Generates a formatted, readable JSON file named `printer-ink-stock-manager-backup-YYYY-MM-DD.json`.
-- Contains `appName`, `appId`, `appVersion`, `schemaVersion`, `exportedAt`, `products`, `movements`, and `settings`.
+- Contains `appName`, `appId`, `appVersion`, `schemaVersion` (`2`), `exportedAt`, `groups`, `products`, `movements`, and `settings`.
 - **Android:** Writes via `@capacitor/filesystem` to cache and opens the native `@capacitor/share` sheet so you can save to Downloads, Drive, Files, email, etc. (falls back to `Directory.Documents` if sharing is unavailable).
 - **Web browser:** Downloads the JSON file directly.
 
 ### Import
-1. Select a previously exported `.json` backup file using the system file picker.
-2. The file is strictly validated before any write occurs: JSON syntax, `schemaVersion` compatibility, required fields, unique IDs/codes/transaction IDs, valid product references, non-negative quantities, and balance math (`previousBalance ± quantity === newBalance`).
-3. A **confirmation screen** displays record counts, timestamp, warnings, and restoration mode options:
-   - **Replace existing data:** Replaces current products, movements, and settings inside one atomic IndexedDB transaction.
-   - **Merge data:** Combines records using stable IDs/codes/transaction IDs, skips duplicates, preserves existing history, and reconciles stock balances from combined movement history (aborting if negative stock would result).
-4. If validation or the database transaction fails, IndexedDB rolls back automatically and existing data remains untouched.
+1. Select a previously exported `.json` backup file using the system file picker (both **schema v1** and **schema v2** backups are accepted).
+2. The file is strictly validated before any write occurs: JSON syntax, `schemaVersion` compatibility, required fields, unique IDs/codes/transaction IDs/group names, valid product references, non-negative quantities, and balance math (`previousBalance ± quantity === newBalance`). Missing `groupId` targets warn and clear cleanly instead of aborting.
+3. A **confirmation screen** displays record counts, file size, duplicate comparison preview, timestamp, warnings, and restoration mode options:
+   - **Merge data (default, safer):** Combines records using stable IDs/codes/transaction IDs and group names, skips duplicates, preserves existing history, and reconciles stock balances from combined movement history (aborting if negative stock would result).
+   - **Replace existing data:** Replaces current groups, products, movements, and settings inside one atomic IndexedDB transaction.
+4. After restore, actual IndexedDB counts are read back and displayed. If validation or the database transaction fails, IndexedDB rolls back automatically and existing data remains untouched.
 
 ---
 

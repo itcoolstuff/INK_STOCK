@@ -16,18 +16,16 @@
   html,
   body {
     font-family: var(--font-sans);
-    background-color: #ffffff;
+    background-color: #f8fafc;
     color: #0f172a;
     overflow-x: hidden;
     -webkit-tap-highlight-color: transparent;
   }
 
-  /* Ensure consistent readable tabular alignment for quantities, balances, codes, and IDs */
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
 
-  /* Prevent iOS/Android auto-zoom on small inputs while keeping touch targets generous */
   input,
   select,
   textarea {
@@ -66,6 +64,65 @@
 
 .pr-safe {
   padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Fast, restrained compositor-only Material-style transitions */
+@keyframes inkFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes inkBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes inkSheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes inkWelcomeEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.92) translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-ink-page {
+  animation: inkFadeIn 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-ink-backdrop {
+  animation: inkBackdropIn 180ms ease-out both;
+}
+
+.animate-ink-sheet {
+  animation: inkSheetIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-ink-welcome {
+  animation: inkWelcomeEnter 320ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @media (prefers-reduced-motion: reduce) {

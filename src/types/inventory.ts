@@ -6,6 +6,17 @@ export type NavTab = 'dashboard' | 'inventory' | 'receive' | 'issue' | 'history'
 
 export type RestoreMode = 'replace' | 'merge';
 
+export type StockStatusFilter = 'active' | 'ok' | 'low' | 'out' | 'inactive' | 'all';
+
+export interface ProductGroup {
+  id: string;
+  name: string;
+  description?: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Product {
   id: string;
   name: string;
@@ -17,6 +28,7 @@ export interface Product {
   currentQuantity: number;
   minStockThreshold: number;
   description?: string;
+  groupId?: string;
   active: boolean;
   createdAt: string;
   updatedAt: string;
@@ -31,6 +43,7 @@ export interface ProductInput {
   unit: string;
   minStockThreshold: number;
   description?: string;
+  groupId?: string;
   initialQuantity?: number;
 }
 
@@ -94,15 +107,44 @@ export interface SettingsMap {
   dateFormat: 'YYYY-MM-DD' | 'DD/MM/YYYY' | 'MM/DD/YYYY';
 }
 
+export interface StockFilters {
+  search: string;
+  status: StockStatusFilter;
+  groupId: string; // 'all' | 'ungrouped' | group.id
+  color: string; // 'all' | color name
+}
+
+export interface HistoryFilters {
+  search: string;
+  productId: string; // 'all' | product.id
+  groupId: string; // 'all' | 'ungrouped' | group.id
+  type: 'all' | MovementType;
+  dateFrom: string;
+  dateTo: string;
+  department: string;
+  person: string;
+  reference: string;
+}
+
 export interface BackupPayload {
   appName: string;
   appId: string;
   appVersion: string;
   schemaVersion: number;
   exportedAt: string;
+  groups?: ProductGroup[];
   products: Product[];
   movements: StockMovement[];
   settings: AppSettings[];
+}
+
+export interface DuplicatePreview {
+  matchingProducts: number;
+  newProducts: number;
+  matchingGroups: number;
+  newGroups: number;
+  duplicateMovements: number;
+  newMovements: number;
 }
 
 export interface BackupValidationResult {
@@ -114,6 +156,7 @@ export interface BackupValidationResult {
     appVersion: string;
     schemaVersion: number;
     exportedAt: string;
+    groupCount: number;
     productCount: number;
     activeProductCount: number;
     movementCount: number;
@@ -123,11 +166,18 @@ export interface BackupValidationResult {
 
 export interface RestoreResult {
   mode: RestoreMode;
+  groupsRestored: number;
   productsRestored: number;
   movementsRestored: number;
   movementsSkipped: number;
   settingsRestored: number;
   reconciledProducts: number;
+  verifiedCounts: {
+    groups: number;
+    products: number;
+    movements: number;
+    settings: number;
+  };
 }
 
 export const INK_TYPES: InkType[] = [

@@ -5,9 +5,16 @@ import type { SettingsMap } from '../types/inventory';
  */
 export function getTodayLocal(): string {
   const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
+  return toLocalDateString(now);
+}
+
+/**
+ * Convert a Date object to local YYYY-MM-DD.
+ */
+export function toLocalDateString(d: Date): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }
 
@@ -51,6 +58,22 @@ export function formatDateTime(isoStr?: string): string {
 }
 
 /**
+ * Format quantity with readable singular/plural unit label (e.g., "1 cartridge", "3 cartridges").
+ */
+export function formatUnitLabel(unit: string, quantity: number): string {
+  const clean = (unit || 'unit').trim();
+  const lower = clean.toLowerCase();
+  if (quantity === 1) return clean;
+  if (lower.endsWith('s') || lower === 'pcs') return clean;
+  if (lower === 'box') return `${clean}es`;
+  return `${clean}s`;
+}
+
+export function formatQuantityWithUnit(quantity: number, unit: string): string {
+  return `${quantity} ${formatUnitLabel(unit, quantity)}`;
+}
+
+/**
  * Compute consistent human-readable stock status label and tone.
  */
 export function getStockStatus(quantity: number, minThreshold: number, active: boolean): {
@@ -83,7 +106,7 @@ export function parseNonNegativeInt(raw: string): number | null {
 }
 
 /**
- * Format a compact color swatch dot hex for ink colors (purely visual cue paired with color name text).
+ * Format a compact color swatch hex for ink colors (always paired with color name text).
  */
 export function getColorHex(color: string): string {
   const normalized = color.trim().toLowerCase();
@@ -97,4 +120,14 @@ export function getColorHex(color: string): string {
   if (normalized.includes('gray') || normalized.includes('grey')) return '#64748B';
   if (normalized.includes('tri')) return '#2563EB';
   return '#CBD5E1';
+}
+
+/**
+ * Format byte sizes concisely (e.g., "14.2 KB").
+ */
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }

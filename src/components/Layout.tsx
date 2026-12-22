@@ -8,12 +8,14 @@ import {
   Package,
   Printer,
   Settings,
+  User,
 } from 'lucide-react';
 import type { NavTab } from '../types/inventory';
 
 interface LayoutProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
+  onOpenWelcome: () => void;
   organizationName: string;
   children: ReactNode;
 }
@@ -35,18 +37,27 @@ const PAGE_TITLES: Record<NavTab, string> = {
   settings: 'Backup & Settings',
 };
 
-export function Layout({ activeTab, onSelectTab, organizationName, children }: LayoutProps) {
+export function Layout({
+  activeTab,
+  onSelectTab,
+  onOpenWelcome,
+  organizationName,
+  children,
+}: LayoutProps) {
   return (
-    <div className="min-h-screen bg-white text-slate-900 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col lg:flex-row">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:shrink-0 lg:fixed lg:inset-y-0 lg:left-0 bg-[#F8FAFC] border-r border-slate-200 z-30">
+      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:shrink-0 lg:fixed lg:inset-y-0 lg:left-0 bg-white border-r border-slate-200 z-30">
         <div className="h-16 px-5 flex items-center gap-2.5 border-b border-slate-200">
           <div className="w-8 h-8 rounded-lg bg-[#0F2942] text-white flex items-center justify-center shrink-0">
             <Printer className="w-4 h-4" />
           </div>
-          <span className="text-sm font-semibold tracking-tight text-slate-900 truncate">
-            InkStock Manager
-          </span>
+          <div className="min-w-0">
+            <span className="block text-sm font-semibold tracking-tight text-slate-900 truncate">
+              INK_STOCK
+            </span>
+            <span className="block text-[11px] text-slate-500 truncate">IT-PHIFA</span>
+          </div>
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1" aria-label="Main navigation">
@@ -61,7 +72,7 @@ export function Layout({ activeTab, onSelectTab, organizationName, children }: L
                 className={`w-full min-h-[42px] px-3 flex items-center gap-3 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-[#0F2942] text-white'
-                    : 'text-slate-700 hover:bg-slate-200/70 hover:text-slate-900'
+                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
@@ -78,13 +89,21 @@ export function Layout({ activeTab, onSelectTab, organizationName, children }: L
             className={`w-full min-h-[42px] px-3 flex items-center gap-3 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
               activeTab === 'settings'
                 ? 'bg-[#0F2942] text-white'
-                : 'text-slate-700 hover:bg-slate-200/70 hover:text-slate-900'
+                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
             <DatabaseBackup className="w-4 h-4 shrink-0" />
             <span>Backup & Settings</span>
           </button>
-          <p className="px-3 pt-2 pb-1 text-xs text-slate-500 truncate">{organizationName}</p>
+          <button
+            type="button"
+            onClick={onOpenWelcome}
+            className="w-full min-h-[40px] px-3 flex items-center gap-3 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors whitespace-nowrap"
+          >
+            <User className="w-4 h-4 shrink-0" />
+            <span>Welcome screen</span>
+          </button>
+          <p className="px-3 pt-1.5 pb-1 text-xs text-slate-500 truncate">{organizationName}</p>
         </div>
       </aside>
 
@@ -92,23 +111,33 @@ export function Layout({ activeTab, onSelectTab, organizationName, children }: L
       <div className="flex-1 flex flex-col min-w-0 lg:pl-60">
         {/* Mobile Top App Bar (compact 52px + safe-area top) */}
         <header className="lg:hidden sticky top-0 z-30 bg-[#0F2942] text-white pt-safe">
-          <div className="h-[52px] px-4 flex items-center justify-between gap-3">
+          <div className="h-[52px] px-4 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <Printer className="w-4 h-4 shrink-0 text-sky-200" />
               <span className="text-base font-semibold tracking-tight truncate">
                 {PAGE_TITLES[activeTab]}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => onSelectTab('settings')}
-              className={`min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-lg transition-colors shrink-0 ${
-                activeTab === 'settings' ? 'bg-white/15 text-white' : 'text-sky-100 hover:bg-white/10'
-              }`}
-              aria-label="Backup and settings"
-            >
-              <Settings className="w-5 h-5" />
-            </button>
+            <div className="flex items-center shrink-0 -mr-2">
+              <button
+                type="button"
+                onClick={onOpenWelcome}
+                className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-lg text-sky-100 hover:bg-white/10 transition-colors"
+                aria-label="Open welcome screen"
+              >
+                <User className="w-[18px] h-[18px]" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectTab('settings')}
+                className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg transition-colors ${
+                  activeTab === 'settings' ? 'bg-white/15 text-white' : 'text-sky-100 hover:bg-white/10'
+                }`}
+                aria-label="Backup and settings"
+              >
+                <Settings className="w-5 h-5" />
+              </button>
+            </div>
           </div>
         </header>
 
@@ -143,8 +172,10 @@ export function Layout({ activeTab, onSelectTab, organizationName, children }: L
         </header>
 
         {/* Page Content */}
-        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-24 lg:py-8 min-w-0">
-          {children}
+        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-24 lg:py-7 min-w-0">
+          <div key={activeTab} className="animate-ink-page">
+            {children}
+          </div>
         </main>
 
         {/* Mobile Bottom Navigation Bar (compact 60px + safe-area bottom) */}

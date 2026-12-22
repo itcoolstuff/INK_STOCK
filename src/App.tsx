@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   clearInventoryData,
+  createGroup,
   createProduct,
   db,
   DEFAULT_SETTINGS,
+  deleteGroup,
   initializeDatabase,
   issueStock,
   loadDemoData,
@@ -12,16 +14,20 @@ import {
   receiveStock,
   saveSettings,
   setProductActive,
+  updateGroup,
   updateProduct,
 } from './db/database';
 import { configureNativeUI, registerBackButtonHandler } from './services/native';
 import type {
+  HistoryFilters,
   IssueStockInput,
   NavTab,
   Product,
   ProductInput,
   ReceiveStockInput,
   SettingsMap,
+  StockFilters,
+  StockMovement,
 } from './types/inventory';
 import { BackupSettingsView } from './components/BackupSettingsView';
 import { DashboardView } from './components/DashboardView';
@@ -29,13 +35,41 @@ import { HistoryView } from './components/HistoryView';
 import { InventoryView } from './components/InventoryView';
 import { IssueStockView } from './components/IssueStockView';
 import { Layout } from './components/Layout';
+import { MovementDetailModal } from './components/MovementDetailModal';
 import { ReceiveStockView } from './components/ReceiveStockView';
+import { DashboardSkeleton } from './components/Skeletons';
+import { StockAlertModal } from './components/StockAlertModal';
+import { WelcomeScreen } from './components/WelcomeScreen';
+
+const INITIAL_STOCK_FILTERS: StockFilters = {
+  search: '',
+  status: 'active',
+  groupId: 'all',
+  color: 'all',
+};
+
+const INITIAL_HISTORY_FILTERS: HistoryFilters = {
+  search: '',
+  productId: 'all',
+  groupId: 'all',
+  type: 'all',
+  dateFrom: '',
+  dateTo: '',
+  department: '',
+  person: '',
+  reference: '',
+};
 
 export default function App() {
   const [dbReady, setDbReady] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
+  const [showWelcome, setShowWelcome] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [preselectedProductId, setPreselectedProductId] = useState<string | undefined>(undefined);
+  const [stockFilters, setStockFilters] = useState<StockFilters>(INITIAL_STOCK_FILTERS);
+  const [historyFilters, setHistoryFilters] = useState<HistoryFilters>(INITIAL_HISTORY_FILTERS);
+  const [stockAlertKind, setStockAlertKind] = useState<'out' | 'low' | null>(null);
+  const [selectedMovement, setSelectedMovement] = useState<StockMovement | null>(null);
   const navStackRef = useRef<NavTab[]>(['dashboard']);
 
   useEffect(() => {
@@ -65,9 +99,20 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
-  // Native Android back button integration
+  // Native Android back button integration: dismiss modals/overlays first, then pop nav stack
   useEffect(() => {
     return registerBackButtonHandler(() => {
+      if (selectedMovement) {
+        setSelectedMovement(null);
+        return true;
+      }
+      if (stockAlertKind) {
+        setStockAlertKind(null);
+        return true;
+      }
+      if (showWelcome) {
+        return false;
+      }
       const stack = navStackRef.current;
       if (stack.length > 1) {
         stack.pop();
@@ -85,7 +130,7 @@ export default function App() {
       }
       return false;
     });
-  }, [activeTab]);
+  }, [activeTab, selectedMovement, stockAlertKind, showWelcome]);
 
   const products = useLiveQuery(
     () => (dbReady ? db.products.toArray() : []),
@@ -97,6 +142,17 @@ export default function App() {
     () => (dbReady ? db.movements.toArray() : []),
     [dbReady],
     [],
+  );
+
+  const rawGroups = useLiveQuery(
+    () => (dbReady ? db.groups.toArray() : []),
+    [dbReady],
+    [],
+  );
+
+  const groups = useMemo(
+    () => [...rawGroups].sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name)),
+    [rawGroups],
   );
 
   const settingRows = useLiveQuery(
@@ -126,6 +182,19 @@ export default function App() {
     return counts;
   }, [movements]);
 
+  const stockAlertProducts = useMemo(() => {
+    if (!stockAlertKind) return [];
+    const active = products.filter((p) => p.active);
+    if (stockAlertKind === 'out') {
+      return active
+        .filter((p) => p.currentQuantity <= 0)
+        .sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return active
+      .filter((p) => p.currentQuantity > 0 && p.currentQuantity <= p.minStockThreshold)
+      .sort((a, b) => a.currentQuantity - b.currentQuantity || a.name.localeCompare(b.name));
+  }, [products, stockAlertKind]);
+
   const handleSaveProduct = useCallback(async (input: ProductInput, productId?: string) => {
     if (productId) {
       await updateProduct(productId, input);
@@ -136,6 +205,24 @@ export default function App() {
 
   const handleToggleActive = useCallback(async (product: Product) => {
     await setProductActive(product.id, !product.active);
+  }, []);
+
+  const handleCreateGroup = useCallback(async (name: string, description?: string) => {
+    await createGroup(name, description);
+  }, []);
+
+  const handleUpdateGroup = useCallback(
+    async (groupId: string, name: string, description?: string) => {
+      await updateGroup(groupId, name, description);
+    },
+    [],
+  );
+
+  const handleDeleteGroup = useCallback(async (groupId: string) => {
+    const clearedCount = await deleteGroup(groupId);
+    setStockFilters((prev) => (prev.groupId === groupId ? { ...prev, groupId: 'all' } : prev));
+    setHistoryFilters((prev) => (prev.groupId === groupId ? { ...prev, groupId: 'all' } : prev));
+    return clearedCount;
   }, []);
 
   const handleReceive = useCallback(
@@ -163,10 +250,15 @@ export default function App() {
   }
 
   if (!dbReady) {
+    return <DashboardSkeleton />;
+  }
+
+  if (showWelcome) {
     return (
-      <div className="min-h-screen bg-white flex items-center justify-center p-6">
-        <p className="text-sm text-slate-600">Opening local inventory database...</p>
-      </div>
+      <WelcomeScreen
+        organizationName={settings.organizationName}
+        onEnter={() => setShowWelcome(false)}
+      />
     );
   }
 
@@ -174,26 +266,36 @@ export default function App() {
     <Layout
       activeTab={activeTab}
       onSelectTab={(tab) => navigateTo(tab)}
+      onOpenWelcome={() => setShowWelcome(true)}
       organizationName={settings.organizationName}
     >
       {activeTab === 'dashboard' && (
         <DashboardView
           products={products}
           movements={movements}
+          groups={groups}
           settings={settings}
           onNavigate={(tab) => navigateTo(tab)}
           onQuickReceive={(id) => navigateTo('receive', id)}
           onQuickIssue={(id) => navigateTo('issue', id)}
+          onOpenStockAlert={(kind) => setStockAlertKind(kind)}
+          onOpenMovementDetail={(mov) => setSelectedMovement(mov)}
         />
       )}
 
       {activeTab === 'inventory' && (
         <InventoryView
           products={products}
+          groups={groups}
           movementCounts={movementCounts}
           settings={settings}
+          filters={stockFilters}
+          onFiltersChange={setStockFilters}
           onSaveProduct={handleSaveProduct}
           onToggleActive={handleToggleActive}
+          onCreateGroup={handleCreateGroup}
+          onUpdateGroup={handleUpdateGroup}
+          onDeleteGroup={handleDeleteGroup}
           onQuickReceive={(id) => navigateTo('receive', id)}
           onQuickIssue={(id) => navigateTo('issue', id)}
         />
@@ -222,13 +324,18 @@ export default function App() {
       {activeTab === 'history' && (
         <HistoryView
           products={products}
+          groups={groups}
           movements={movements}
           settings={settings}
+          filters={historyFilters}
+          onFiltersChange={setHistoryFilters}
+          onSelectMovement={(mov) => setSelectedMovement(mov)}
         />
       )}
 
       {activeTab === 'settings' && (
         <BackupSettingsView
+          groupCount={groups.length}
           productCount={products.length}
           movementCount={movements.length}
           settings={settings}
@@ -237,8 +344,27 @@ export default function App() {
           onSaveSettings={saveSettings}
           onClearData={clearInventoryData}
           onLoadDemoData={loadDemoData}
+          onOpenWelcome={() => setShowWelcome(true)}
         />
       )}
+
+      <StockAlertModal
+        open={stockAlertKind !== null}
+        kind={stockAlertKind ?? 'out'}
+        products={stockAlertProducts}
+        groups={groups}
+        organizationName={settings.organizationName}
+        onClose={() => setStockAlertKind(null)}
+        onQuickReceive={(id) => navigateTo('receive', id)}
+      />
+
+      <MovementDetailModal
+        movement={selectedMovement}
+        products={products}
+        groups={groups}
+        dateFormat={settings.dateFormat}
+        onClose={() => setSelectedMovement(null)}
+      />
     </Layout>
   );
 }

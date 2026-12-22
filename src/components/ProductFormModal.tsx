@@ -6,6 +6,7 @@ import {
   INK_TYPES,
   type InkType,
   type Product,
+  type ProductGroup,
   type ProductInput,
 } from '../types/inventory';
 import { parseNonNegativeInt } from '../utils/format';
@@ -13,24 +14,29 @@ import { parseNonNegativeInt } from '../utils/format';
 interface ProductFormModalProps {
   open: boolean;
   editingProduct: Product | null;
+  groups: ProductGroup[];
   defaultUnit: string;
   defaultMinThreshold: number;
   onClose: () => void;
+  onManageGroups?: () => void;
   onSubmit: (data: ProductInput, productId?: string) => Promise<void>;
 }
 
 export function ProductFormModal({
   open,
   editingProduct,
+  groups,
   defaultUnit,
   defaultMinThreshold,
   onClose,
+  onManageGroups,
   onSubmit,
 }: ProductFormModalProps) {
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
   const [inkType, setInkType] = useState<InkType>('Toner Cartridge');
   const [color, setColor] = useState('Black');
+  const [groupId, setGroupId] = useState('');
   const [compatiblePrinter, setCompatiblePrinter] = useState('');
   const [unit, setUnit] = useState(defaultUnit);
   const [initialQuantity, setInitialQuantity] = useState('0');
@@ -48,6 +54,7 @@ export function ProductFormModal({
       setCode(editingProduct.code);
       setInkType(editingProduct.inkType);
       setColor(editingProduct.color);
+      setGroupId(editingProduct.groupId ?? '');
       setCompatiblePrinter(editingProduct.compatiblePrinter);
       setUnit(editingProduct.unit);
       setInitialQuantity(String(editingProduct.currentQuantity));
@@ -58,6 +65,7 @@ export function ProductFormModal({
       setCode('');
       setInkType('Toner Cartridge');
       setColor('Black');
+      setGroupId('');
       setCompatiblePrinter('');
       setUnit(defaultUnit);
       setInitialQuantity('0');
@@ -130,6 +138,7 @@ export function ProductFormModal({
           unit: unit.trim(),
           minStockThreshold: parsedMin,
           description: description.trim(),
+          groupId: groupId || undefined,
           initialQuantity: parsedInitial,
         },
         editingProduct?.id,
@@ -270,6 +279,36 @@ export function ProductFormModal({
                 ))}
               </datalist>
             </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="prod-group" className="block text-sm font-medium text-slate-800">
+                Group (optional)
+              </label>
+              {onManageGroups && (
+                <button
+                  type="button"
+                  onClick={onManageGroups}
+                  className="text-xs font-medium text-[#0F2942] hover:underline"
+                >
+                  Manage groups
+                </button>
+              )}
+            </div>
+            <select
+              id="prod-group"
+              value={groupId}
+              onChange={(e) => setGroupId(e.target.value)}
+              className="mt-1.5 w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"
+            >
+              <option value="">No group (ungrouped)</option>
+              {groups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div>

@@ -12,8 +12,10 @@ import type {
   AppSettings,
   BackupPayload,
   BackupValidationResult,
+  DuplicatePreview,
   InkType,
   Product,
+  ProductGroup,
   RestoreMode,
   RestoreResult,
   StockMovement,
@@ -36,20 +38,25 @@ export function getBackupFilename(): string {
  * Read the complete database state into a validated BackupPayload object.
  */
 export async function buildBackupPayload(): Promise<BackupPayload> {
-  const [products, movements, settings] = await db.transaction(
+  const [groups, products, movements, settings] = await db.transaction(
     'r',
-    [db.products, db.movements, db.settings],
-    async () => Promise.all([
-      db.products.toArray(),
-      db.movements.toArray(),
-      db.settings.toArray(),
-    ]),
+    [db.groups, db.products, db.movements, db.settings],
+    async () =>
+      Promise.all([
+        db.groups.toArray(),
+        db.products.toArray(),
+        db.movements.toArray(),
+        db.settings.toArray(),
+      ]),
   );
 
   // Sort deterministically for readable, diff-friendly JSON backups.
+  const sortedGroups = [...groups].sort(
+    (a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name),
+  );
   const sortedProducts = [...products].sort((a, b) => a.code.localeCompare(b.code));
-  const sortedMovements = [...movements].sort((a, b) =>
-    a.createdAt.localeCompare(b.createdAt) || a.txId.localeCompare(b.txId),
+  const sortedMovements = [...movements].sort(
+    (a, b) => a.createdAt.localeCompare(b.createdAt) || a.txId.localeCompare(b.txId),
   );
   const sortedSettings = [...settings].sort((a, b) => a.key.localeCompare(b.key));
 
@@ -59,6 +66,7 @@ export async function buildBackupPayload(): Promise<BackupPayload> {
     appVersion: APP_VERSION,
     schemaVersion: CURRENT_SCHEMA_VERSION,
     exportedAt: new Date().toISOString(),
+    groups: sortedGroups,
     products: sortedProducts,
     movements: sortedMovements,
     settings: sortedSettings,
@@ -70,21 +78,22 @@ export interface ExportBackupResult {
   method: 'android-share' | 'android-file' | 'web-download';
   message: string;
   sizeBytes: number;
+  groupCount: number;
   productCount: number;
   movementCount: number;
 }
 
 /**
  * Export the entire database as a readable JSON file.
- * On Android, writes the file via Capacitor Filesystem and opens the native Share sheet
- * (so users can save to Drive, Downloads, Files, email, or messaging).
- * On desktop/mobile web browsers, triggers a standard file download.
+ * On Android, writes the file via Capacitor Filesystem and opens the native Share sheet.
+ * On web browsers, triggers a standard file download.
  */
 export async function exportBackupFile(): Promise<ExportBackupResult> {
   const payload = await buildBackupPayload();
   const jsonText = JSON.stringify(payload, null, 2);
   const filename = getBackupFilename();
   const sizeBytes = new Blob([jsonText], { type: 'application/json' }).size;
+  const groupCount = payload.groups?.length ?? 0;
   const now = new Date().toISOString();
 
   if (Capacitor.isNativePlatform()) {
@@ -99,7 +108,7 @@ export async function exportBackupFile(): Promise<ExportBackupResult> {
       try {
         await Share.share({
           title: 'Printer Ink Stock Backup',
-          text: `Backup created on ${getTodayLocal()} (${payload.products.length} products, ${payload.movements.length} movements).`,
+          text: `Backup created on ${getTodayLocal()} (${payload.products.length} products, ${payload.movements.length} movements, ${groupCount} groups).`,
           url: writeResult.uri,
           dialogTitle: 'Save or share JSON backup',
         });
@@ -110,11 +119,11 @@ export async function exportBackupFile(): Promise<ExportBackupResult> {
           method: 'android-share',
           message: `Backup ready to save or share: ${filename}`,
           sizeBytes,
+          groupCount,
           productCount: payload.products.length,
           movementCount: payload.movements.length,
         };
       } catch (shareError) {
-        // If user cancels share sheet or share fails, also persist in Documents folder.
         const errMsg = shareError instanceof Error ? shareError.message.toLowerCase() : '';
         if (errMsg.includes('cancel')) {
           await db.meta.put({ key: 'lastBackupAt', value: now, updatedAt: now });
@@ -123,6 +132,7 @@ export async function exportBackupFile(): Promise<ExportBackupResult> {
             method: 'android-share',
             message: 'Share dialog was closed before saving.',
             sizeBytes,
+            groupCount,
             productCount: payload.products.length,
             movementCount: payload.movements.length,
           };
@@ -141,6 +151,7 @@ export async function exportBackupFile(): Promise<ExportBackupResult> {
           method: 'android-file',
           message: `Backup saved to Documents/${filename}`,
           sizeBytes,
+          groupCount,
           productCount: payload.products.length,
           movementCount: payload.movements.length,
         };
@@ -152,7 +163,6 @@ export async function exportBackupFile(): Promise<ExportBackupResult> {
     }
   }
 
-  // Web browser fallback download
   const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -171,6 +181,7 @@ export async function exportBackupFile(): Promise<ExportBackupResult> {
     method: 'web-download',
     message: `Downloaded ${filename}`,
     sizeBytes,
+    groupCount,
     productCount: payload.products.length,
     movementCount: payload.movements.length,
   };
@@ -194,7 +205,7 @@ function isValidIsoDateOnly(value: unknown): value is string {
 
 /**
  * Strictly validate an uploaded JSON backup string before showing the confirmation preview.
- * Prevents malformed, corrupt, or incompatible data from ever entering IndexedDB.
+ * Accepts both schemaVersion 1 (legacy, no groups) and schemaVersion 2 (with optional groups).
  */
 export function validateBackupJson(rawText: string): BackupValidationResult {
   const errors: string[] = [];
@@ -225,7 +236,11 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
 
   const root = parsed as Record<string, unknown>;
 
-  if (root.schemaVersion === undefined || typeof root.schemaVersion !== 'number' || !Number.isInteger(root.schemaVersion)) {
+  if (
+    root.schemaVersion === undefined ||
+    typeof root.schemaVersion !== 'number' ||
+    !Number.isInteger(root.schemaVersion)
+  ) {
     errors.push('Missing or invalid "schemaVersion" field.');
   } else if (root.schemaVersion < 1) {
     errors.push(`Unsupported schema version: ${root.schemaVersion}.`);
@@ -239,6 +254,9 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
     warnings.push(`Backup appName "${String(root.appName)}" differs from "${APP_NAME}".`);
   }
 
+  if (root.groups !== undefined && !Array.isArray(root.groups)) {
+    errors.push('Invalid "groups" field (expected an array).');
+  }
   if (!Array.isArray(root.products)) {
     errors.push('Missing or invalid "products" array.');
   }
@@ -253,9 +271,58 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
     return { valid: false, errors, warnings };
   }
 
+  const rawGroups = (root.groups as unknown[]) ?? [];
   const rawProducts = root.products as unknown[];
   const rawMovements = root.movements as unknown[];
   const rawSettings = (root.settings as unknown[]) ?? [];
+
+  if (root.schemaVersion === 1 && root.groups === undefined) {
+    warnings.push('Legacy schema v1 backup detected (no product groups). All products will remain ungrouped and compatible.');
+  }
+
+  const validGroups: ProductGroup[] = [];
+  const groupIds = new Set<string>();
+  const groupNames = new Set<string>();
+  const nowIso = new Date().toISOString();
+
+  for (let i = 0; i < rawGroups.length; i += 1) {
+    const item = rawGroups[i];
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      errors.push(`Group #${i + 1} is not a valid object.`);
+      continue;
+    }
+    const g = item as Record<string, unknown>;
+    if (!isNonEmptyString(g.id)) {
+      errors.push(`Group #${i + 1} is missing a valid "id".`);
+      continue;
+    }
+    const gId = g.id.trim();
+    if (groupIds.has(gId)) {
+      errors.push(`Duplicate group id "${gId}" found in backup.`);
+      continue;
+    }
+    if (!isNonEmptyString(g.name)) {
+      errors.push(`Group "${gId}" is missing a valid "name".`);
+      continue;
+    }
+    const gName = g.name.trim();
+    const gNameLower = gName.toLowerCase();
+    if (groupNames.has(gNameLower)) {
+      errors.push(`Duplicate group name "${gName}" found in backup.`);
+      continue;
+    }
+    groupIds.add(gId);
+    groupNames.add(gNameLower);
+
+    validGroups.push({
+      id: gId,
+      name: gName,
+      description: typeof g.description === 'string' ? g.description.trim() : '',
+      sortOrder: typeof g.sortOrder === 'number' && Number.isFinite(g.sortOrder) ? g.sortOrder : i,
+      createdAt: isNonEmptyString(g.createdAt) ? g.createdAt : nowIso,
+      updatedAt: isNonEmptyString(g.updatedAt) ? g.updatedAt : nowIso,
+    });
+  }
 
   const validProducts: Product[] = [];
   const productIds = new Set<string>();
@@ -272,12 +339,13 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
       errors.push(`Product #${i + 1} is missing a valid "id".`);
       continue;
     }
-    if (productIds.has(p.id)) {
-      errors.push(`Duplicate product id "${p.id}" found in backup.`);
+    const pId = p.id.trim();
+    if (productIds.has(pId)) {
+      errors.push(`Duplicate product id "${pId}" found in backup.`);
       continue;
     }
     if (!isNonEmptyString(p.name)) {
-      errors.push(`Product "${p.id}" is missing a valid "name".`);
+      errors.push(`Product "${pId}" is missing a valid "name".`);
       continue;
     }
     if (!isNonEmptyString(p.code)) {
@@ -290,15 +358,15 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
       continue;
     }
     if (!isNonNegativeSafeInt(p.currentQuantity)) {
-      errors.push(`Product "${p.code}" has an invalid or negative "currentQuantity".`);
+      errors.push(`Product "${upperCode}" has an invalid or negative "currentQuantity".`);
       continue;
     }
     if (!isNonNegativeSafeInt(p.minStockThreshold)) {
-      errors.push(`Product "${p.code}" has an invalid "minStockThreshold".`);
+      errors.push(`Product "${upperCode}" has an invalid "minStockThreshold".`);
       continue;
     }
     if (typeof p.active !== 'boolean') {
-      errors.push(`Product "${p.code}" is missing boolean "active" status.`);
+      errors.push(`Product "${upperCode}" is missing boolean "active" status.`);
       continue;
     }
 
@@ -307,15 +375,26 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
         ? (p.inkType as InkType)
         : 'Other';
     if (inkType === 'Other' && p.inkType !== 'Other') {
-      warnings.push(`Product "${p.code}" had unknown inkType "${String(p.inkType)}"; mapped to "Other".`);
+      warnings.push(`Product "${upperCode}" had unknown inkType "${String(p.inkType)}"; mapped to "Other".`);
     }
 
-    productIds.add(p.id);
+    let resolvedGroupId: string | undefined;
+    if (isNonEmptyString(p.groupId)) {
+      const candidate = p.groupId.trim();
+      if (groupIds.has(candidate)) {
+        resolvedGroupId = candidate;
+      } else {
+        warnings.push(
+          `Product "${upperCode}" references missing groupId "${candidate}"; it will be left ungrouped on restore.`,
+        );
+      }
+    }
+
+    productIds.add(pId);
     productCodes.add(upperCode);
 
-    const now = new Date().toISOString();
     validProducts.push({
-      id: p.id.trim(),
+      id: pId,
       name: p.name.trim(),
       code: upperCode,
       inkType,
@@ -325,9 +404,10 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
       currentQuantity: p.currentQuantity,
       minStockThreshold: p.minStockThreshold,
       description: typeof p.description === 'string' ? p.description.trim() : '',
+      groupId: resolvedGroupId,
       active: p.active,
-      createdAt: isNonEmptyString(p.createdAt) ? p.createdAt : now,
-      updatedAt: isNonEmptyString(p.updatedAt) ? p.updatedAt : now,
+      createdAt: isNonEmptyString(p.createdAt) ? p.createdAt : nowIso,
+      updatedAt: isNonEmptyString(p.updatedAt) ? p.updatedAt : nowIso,
     });
   }
 
@@ -347,75 +427,77 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
       errors.push(`Movement #${i + 1} is missing a valid "id".`);
       continue;
     }
-    if (movementIds.has(m.id)) {
-      errors.push(`Duplicate movement id "${m.id}" found in backup.`);
+    const mId = m.id.trim();
+    if (movementIds.has(mId)) {
+      errors.push(`Duplicate movement id "${mId}" found in backup.`);
       continue;
     }
     if (!isNonEmptyString(m.txId)) {
-      errors.push(`Movement "${m.id}" is missing a valid "txId".`);
+      errors.push(`Movement "${mId}" is missing a valid "txId".`);
       continue;
     }
-    if (txIds.has(m.txId)) {
-      errors.push(`Duplicate transaction ID "${m.txId}" found in backup.`);
+    const txId = m.txId.trim();
+    if (txIds.has(txId)) {
+      errors.push(`Duplicate transaction ID "${txId}" found in backup.`);
       continue;
     }
     if (!isNonEmptyString(m.productId)) {
-      errors.push(`Movement "${m.txId}" is missing a valid "productId".`);
+      errors.push(`Movement "${txId}" is missing a valid "productId".`);
       continue;
     }
-    if (!productIds.has(m.productId)) {
-      errors.push(`Movement "${m.txId}" references missing productId "${m.productId}".`);
+    const mProductId = m.productId.trim();
+    if (!productIds.has(mProductId)) {
+      errors.push(`Movement "${txId}" references missing productId "${mProductId}".`);
       continue;
     }
     if (m.type !== 'receive' && m.type !== 'issue') {
-      errors.push(`Movement "${m.txId}" has invalid type "${String(m.type)}" (expected "receive" or "issue").`);
+      errors.push(`Movement "${txId}" has invalid type "${String(m.type)}" (expected "receive" or "issue").`);
       continue;
     }
     if (!isPositiveSafeInt(m.quantity)) {
-      errors.push(`Movement "${m.txId}" has invalid quantity (must be positive integer).`);
+      errors.push(`Movement "${txId}" has invalid quantity (must be positive integer).`);
       continue;
     }
     if (!isNonNegativeSafeInt(m.previousBalance) || !isNonNegativeSafeInt(m.newBalance)) {
-      errors.push(`Movement "${m.txId}" has invalid or negative balance values.`);
+      errors.push(`Movement "${txId}" has invalid or negative balance values.`);
       continue;
     }
-    const expectedBalance = m.type === 'receive'
-      ? m.previousBalance + m.quantity
-      : m.previousBalance - m.quantity;
+    const expectedBalance =
+      m.type === 'receive' ? m.previousBalance + m.quantity : m.previousBalance - m.quantity;
     if (expectedBalance !== m.newBalance) {
       errors.push(
-        `Movement "${m.txId}" balance mismatch (prev ${m.previousBalance}, qty ${m.quantity}, new ${m.newBalance}).`,
+        `Movement "${txId}" balance mismatch (prev ${m.previousBalance}, qty ${m.quantity}, new ${m.newBalance}).`,
       );
       continue;
     }
     if (!isValidIsoDateOnly(m.date)) {
-      errors.push(`Movement "${m.txId}" has invalid date "${String(m.date)}" (expected YYYY-MM-DD).`);
+      errors.push(`Movement "${txId}" has invalid date "${String(m.date)}" (expected YYYY-MM-DD).`);
       continue;
     }
 
     const clientRequestId = isNonEmptyString(m.clientRequestId)
       ? m.clientRequestId.trim()
-      : `restored-${m.id}`;
+      : `restored-${mId}`;
     if (reqIds.has(clientRequestId)) {
       errors.push(`Duplicate clientRequestId "${clientRequestId}" found in backup.`);
       continue;
     }
 
-    movementIds.add(m.id);
-    txIds.add(m.txId);
+    movementIds.add(mId);
+    txIds.add(txId);
     reqIds.add(clientRequestId);
 
-    const linkedProduct = validProducts.find((p) => p.id === m.productId);
+    const linkedProduct = validProducts.find((p) => p.id === mProductId);
     validMovements.push({
-      id: m.id.trim(),
-      txId: m.txId.trim(),
-      productId: m.productId.trim(),
+      id: mId,
+      txId,
+      productId: mProductId,
       productName: isNonEmptyString(m.productName)
         ? m.productName.trim()
-        : linkedProduct?.name ?? 'Unknown Product',
+        : (linkedProduct?.name ?? 'Unknown Product'),
       productCode: isNonEmptyString(m.productCode)
         ? m.productCode.trim()
-        : linkedProduct?.code ?? 'UNKNOWN',
+        : (linkedProduct?.code ?? 'UNKNOWN'),
       type: m.type,
       quantity: m.quantity,
       previousBalance: m.previousBalance,
@@ -449,12 +531,11 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
       validSettings.push({
         key: s.key.trim(),
         value: s.value,
-        updatedAt: isNonEmptyString(s.updatedAt) ? s.updatedAt : new Date().toISOString(),
+        updatedAt: isNonEmptyString(s.updatedAt) ? s.updatedAt : nowIso,
       });
     }
   }
 
-  // Check per-product stock sum consistency against movement history
   if (errors.length === 0) {
     const netByProduct = new Map<string, number>();
     for (const mov of validMovements) {
@@ -484,6 +565,7 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
     appVersion: isNonEmptyString(root.appVersion) ? root.appVersion : '1.0.0',
     schemaVersion: root.schemaVersion as number,
     exportedAt,
+    groups: validGroups,
     products: validProducts,
     movements: validMovements,
     settings: validSettings,
@@ -498,11 +580,70 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
       appVersion: payload.appVersion,
       schemaVersion: payload.schemaVersion,
       exportedAt: payload.exportedAt,
+      groupCount: validGroups.length,
       productCount: validProducts.length,
       activeProductCount: validProducts.filter((p) => p.active).length,
       movementCount: validMovements.length,
       settingsCount: validSettings.length,
     },
+  };
+}
+
+/**
+ * Inspect how a validated backup compares against the current local database
+ * so the user sees duplicate/new counts before confirming a restore.
+ */
+export async function analyzeBackupDuplicates(payload: BackupPayload): Promise<DuplicatePreview> {
+  const [existingGroups, existingProducts, existingMovements] = await Promise.all([
+    db.groups.toArray(),
+    db.products.toArray(),
+    db.movements.toArray(),
+  ]);
+
+  const groupIds = new Set(existingGroups.map((g) => g.id));
+  const groupNames = new Set(existingGroups.map((g) => g.name.toLowerCase()));
+  let matchingGroups = 0;
+  let newGroups = 0;
+  for (const bg of payload.groups ?? []) {
+    if (groupIds.has(bg.id) || groupNames.has(bg.name.toLowerCase())) {
+      matchingGroups += 1;
+    } else {
+      newGroups += 1;
+    }
+  }
+
+  const productIds = new Set(existingProducts.map((p) => p.id));
+  const productCodes = new Set(existingProducts.map((p) => p.code.toUpperCase()));
+  let matchingProducts = 0;
+  let newProducts = 0;
+  for (const bp of payload.products) {
+    if (productIds.has(bp.id) || productCodes.has(bp.code.toUpperCase())) {
+      matchingProducts += 1;
+    } else {
+      newProducts += 1;
+    }
+  }
+
+  const movIds = new Set(existingMovements.map((m) => m.id));
+  const txIds = new Set(existingMovements.map((m) => m.txId));
+  const reqIds = new Set(existingMovements.map((m) => m.clientRequestId));
+  let duplicateMovements = 0;
+  let newMovements = 0;
+  for (const bm of payload.movements) {
+    if (movIds.has(bm.id) || txIds.has(bm.txId) || reqIds.has(bm.clientRequestId)) {
+      duplicateMovements += 1;
+    } else {
+      newMovements += 1;
+    }
+  }
+
+  return {
+    matchingProducts,
+    newProducts,
+    matchingGroups,
+    newGroups,
+    duplicateMovements,
+    newMovements,
   };
 }
 
@@ -515,11 +656,13 @@ export async function restoreBackup(
   mode: RestoreMode,
 ): Promise<RestoreResult> {
   const now = new Date().toISOString();
+  const backupGroups = payload.groups ?? [];
 
   return db.transaction(
     'rw',
-    [db.products, db.movements, db.settings, db.meta],
+    [db.groups, db.products, db.movements, db.settings, db.meta],
     async () => {
+      let groupsRestored = 0;
       let productsRestored = 0;
       let movementsRestored = 0;
       let movementsSkipped = 0;
@@ -529,11 +672,17 @@ export async function restoreBackup(
       if (mode === 'replace') {
         await db.movements.clear();
         await db.products.clear();
+        await db.groups.clear();
         if (payload.settings.length > 0) {
           await db.settings.clear();
         }
 
-        // Compute stock purely from movement history so balances stay consistent
+        const validGroupIds = new Set(backupGroups.map((g) => g.id));
+        if (backupGroups.length > 0) {
+          await db.groups.bulkAdd(backupGroups);
+          groupsRestored = backupGroups.length;
+        }
+
         const netByProduct = new Map<string, number>();
         for (const mov of payload.movements) {
           const delta = mov.type === 'receive' ? mov.quantity : -mov.quantity;
@@ -546,7 +695,11 @@ export async function restoreBackup(
             throw new Error(`Restore aborted: negative stock detected for ${p.code}.`);
           }
           if (computed !== p.currentQuantity) reconciledProducts += 1;
-          return { ...p, currentQuantity: computed };
+          return {
+            ...p,
+            groupId: p.groupId && validGroupIds.has(p.groupId) ? p.groupId : undefined,
+            currentQuantity: computed,
+          };
         });
 
         if (sanitizedProducts.length > 0) {
@@ -562,25 +715,49 @@ export async function restoreBackup(
           settingsRestored = payload.settings.length;
         }
       } else {
-        // MERGE MODE: Preserve existing records & prevent duplicates by stable ID / code / txId
+        // MERGE MODE: Preserve existing records & prevent duplicates across groups/products/movements
+        const existingGroups = await db.groups.toArray();
         const existingProducts = await db.products.toArray();
         const existingMovements = await db.movements.toArray();
 
+        const groupById = new Map(existingGroups.map((g) => [g.id, g]));
+        const groupByName = new Map(existingGroups.map((g) => [g.name.toLowerCase(), g]));
+        const groupIdRemap = new Map<string, string>();
+        const groupsToAdd: ProductGroup[] = [];
+
+        for (const bg of backupGroups) {
+          const byId = groupById.get(bg.id);
+          const byName = groupByName.get(bg.name.toLowerCase());
+          if (byId) {
+            groupIdRemap.set(bg.id, byId.id);
+          } else if (byName) {
+            groupIdRemap.set(bg.id, byName.id);
+          } else {
+            groupIdRemap.set(bg.id, bg.id);
+            groupsToAdd.push(bg);
+            groupById.set(bg.id, bg);
+            groupByName.set(bg.name.toLowerCase(), bg);
+            groupsRestored += 1;
+          }
+        }
+        if (groupsToAdd.length > 0) {
+          await db.groups.bulkAdd(groupsToAdd);
+        }
+
         const productById = new Map(existingProducts.map((p) => [p.id, p]));
         const productByCode = new Map(existingProducts.map((p) => [p.code.toUpperCase(), p]));
-        const idRemap = new Map<string, string>(); // backup productId -> target productId
-
+        const idRemap = new Map<string, string>();
         const productsToPut = new Map<string, Product>();
 
         for (const bp of payload.products) {
           const byId = productById.get(bp.id);
           const byCode = productByCode.get(bp.code.toUpperCase());
+          const remappedGroupId = bp.groupId ? groupIdRemap.get(bp.groupId) : undefined;
 
           if (byId) {
             idRemap.set(bp.id, byId.id);
             productsToPut.set(byId.id, {
               ...byId,
-              // Keep newer metadata if backup product has a later updatedAt
               ...(bp.updatedAt > byId.updatedAt
                 ? {
                     name: bp.name,
@@ -590,18 +767,22 @@ export async function restoreBackup(
                     unit: bp.unit,
                     minStockThreshold: bp.minStockThreshold,
                     description: bp.description,
+                    groupId: remappedGroupId ?? byId.groupId,
                     active: bp.active,
                     updatedAt: bp.updatedAt,
                   }
                 : {}),
             });
           } else if (byCode) {
-            // Same cartridge code already exists under a different ID; link movements cleanly
             idRemap.set(bp.id, byCode.id);
             productsToPut.set(byCode.id, byCode);
           } else {
             idRemap.set(bp.id, bp.id);
-            const newProd: Product = { ...bp, currentQuantity: 0 };
+            const newProd: Product = {
+              ...bp,
+              groupId: remappedGroupId,
+              currentQuantity: 0,
+            };
             productsToPut.set(bp.id, newProd);
             productById.set(bp.id, newProd);
             productByCode.set(bp.code.toUpperCase(), newProd);
@@ -624,7 +805,8 @@ export async function restoreBackup(
             continue;
           }
           const targetProductId = idRemap.get(bm.productId) ?? bm.productId;
-          const targetProduct = productById.get(targetProductId) ?? productsToPut.get(targetProductId);
+          const targetProduct =
+            productById.get(targetProductId) ?? productsToPut.get(targetProductId);
           if (!targetProduct) {
             throw new Error(`Restore aborted: could not resolve product for movement ${bm.txId}.`);
           }
@@ -642,7 +824,6 @@ export async function restoreBackup(
           existingReqIds.add(remapped.clientRequestId);
         }
 
-        // Write products & added movements, then recompute consistent stock balances per affected product
         const allProductsMap = new Map(existingProducts.map((p) => [p.id, p]));
         for (const [id, prod] of productsToPut.entries()) {
           allProductsMap.set(id, prod);
@@ -664,7 +845,10 @@ export async function restoreBackup(
             );
           }
           if (productsToPut.has(prod.id) || prod.currentQuantity !== computed) {
-            if (prod.currentQuantity !== computed && existingProducts.some((ep) => ep.id === prod.id)) {
+            if (
+              prod.currentQuantity !== computed &&
+              existingProducts.some((ep) => ep.id === prod.id)
+            ) {
               reconciledProducts += 1;
             }
             updatedProducts.push({ ...prod, currentQuantity: computed });
@@ -696,13 +880,28 @@ export async function restoreBackup(
         { key: 'lastRestoreMode', value: mode, updatedAt: now },
       ]);
 
+      const [verifiedGroups, verifiedProducts, verifiedMovements, verifiedSettings] =
+        await Promise.all([
+          db.groups.count(),
+          db.products.count(),
+          db.movements.count(),
+          db.settings.count(),
+        ]);
+
       return {
         mode,
+        groupsRestored,
         productsRestored,
         movementsRestored,
         movementsSkipped,
         settingsRestored,
         reconciledProducts,
+        verifiedCounts: {
+          groups: verifiedGroups,
+          products: verifiedProducts,
+          movements: verifiedMovements,
+          settings: verifiedSettings,
+        },
       };
     },
   );
