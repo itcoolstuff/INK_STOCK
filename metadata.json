@@ -1,0 +1,6 @@
+{
+  "name": "Printer Ink Stock Manager",
+  "description": "Offline-first printer ink and toner inventory manager powered by IndexedDB with JSON backup and Android APK support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

@@ -1,0 +1,19 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Android / Capacitor secrets & build outputs
+*.jks
+*.keystore
+*.p12
+android/local.properties
+android/app/release/
+android/app/build/
+android/build/
+android/.gradle/
+android/keystore.properties
