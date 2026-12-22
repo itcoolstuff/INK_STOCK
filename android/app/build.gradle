@@ -1,6 +1,6 @@
 apply plugin: 'com.android.application'
 
-def keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+def keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim()
 def keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
 def keyAliasValue = System.getenv("ANDROID_KEY_ALIAS")
 def keyPasswordValue = System.getenv("ANDROID_KEY_PASSWORD")
@@ -23,6 +23,11 @@ android {
         }
     }
 
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+
     signingConfigs {
         if (hasReleaseSigning) {
             release {
@@ -37,7 +42,7 @@ android {
     buildTypes {
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (hasReleaseSigning) {
                 signingConfig signingConfigs.release
             }

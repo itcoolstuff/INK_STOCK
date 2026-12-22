@@ -235,7 +235,7 @@ export function BackupSettingsView({
       await onLoadDemoData();
       setBackupNotice({
         tone: 'success',
-        text: 'Starter cartridge catalog (24 items, quantity 0) loaded.',
+        text: 'Starter catalog (28 products with opening balances) loaded.',
       });
     } finally {
       setLoadingDemo(false);

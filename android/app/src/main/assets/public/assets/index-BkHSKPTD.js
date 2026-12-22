@@ -17258,7 +17258,7 @@ var APP_NAME = "Printer Ink Stock Manager";
 var DEFAULT_SETTINGS = {
 	organizationName: "IT & Office Supplies",
 	defaultUnit: "cartridge",
-	defaultMinThreshold: 3,
+	defaultMinThreshold: 2,
 	dateFormat: "YYYY-MM-DD"
 };
 var PrinterInkStockDB = class extends Dexie {
@@ -17295,17 +17295,43 @@ var InsufficientStockError = class extends Error {
 		this.requested = requested;
 	}
 };
-var CATALOG_REVISION = "real-stock-2026-12-22";
+var CATALOG_REVISION = "real-stock-limit2-2026-12-22";
 var LEGACY_MOCK_PRODUCT_IDS = /* @__PURE__ */ new Set([
 	"prod-hp-58x-blk",
 	"prod-epson-003-cyan",
 	"prod-canon-054-mag",
 	"prod-brother-tn2420"
 ]);
+var STARTER_PRODUCT_IDS = /* @__PURE__ */ new Set([
+	"prod-hp-206a-blk",
+	"prod-hp-206a-cyn",
+	"prod-hp-206a-yel",
+	"prod-hp-206a-mag",
+	"prod-hp-215a-blk",
+	"prod-hp-215a-cyn",
+	"prod-hp-215a-yel",
+	"prod-hp-215a-mag",
+	"prod-hp-414a-blk",
+	"prod-hp-414a-cyn",
+	"prod-hp-414a-yel",
+	"prod-hp-414a-mag",
+	"prod-hp-508a-blk",
+	"prod-hp-508a-cyn",
+	"prod-hp-508a-yel",
+	"prod-hp-508a-mag",
+	"prod-hp-58a-blk",
+	"prod-2822a-blk",
+	"prod-hp-664-blk",
+	"prod-hp-664-tri",
+	"prod-canon-075h-blk",
+	"prod-canon-075h-cyn",
+	"prod-canon-075h-mag",
+	"prod-canon-075h-yel"
+]);
 /**
 * Initialize database metadata and default settings on first boot.
-* Seeds the user's starting cartridge catalog (quantities at 0, no synthetic movements)
-* and safely replaces the initial mockup dataset if it was never modified.
+* Seeds the user's real cartridge catalog, printer/department mappings,
+* and opening stock reception movements. Safely upgrades untouched starter databases.
 */
 async function initializeDatabase() {
 	await db.open();
@@ -17315,6 +17341,7 @@ async function initializeDatabase() {
 		await db.transaction("rw", [
 			db.products,
 			db.movements,
+			db.settings,
 			db.meta
 		], async () => {
 			await db.meta.put({
@@ -17322,17 +17349,59 @@ async function initializeDatabase() {
 				value: String(1),
 				updatedAt: now
 			});
-			if ((await db.meta.get("catalogRevision"))?.value === CATALOG_REVISION) return;
+			const revision = await db.meta.get("catalogRevision");
+			if (revision?.value === CATALOG_REVISION) return;
 			const demoFlag = await db.meta.get("demoLoaded");
 			const existingProducts = await db.products.toArray();
+			const existingMovementCount = await db.movements.count();
 			const onlyLegacyMocks = existingProducts.length > 0 && existingProducts.every((p) => LEGACY_MOCK_PRODUCT_IDS.has(p.id));
-			if (demoFlag?.value === "true" && onlyLegacyMocks) {
+			const onlyUntouchedZeroCatalog = existingMovementCount === 0 && existingProducts.length > 0 && existingProducts.every((p) => STARTER_PRODUCT_IDS.has(p.id) && p.currentQuantity === 0);
+			if (demoFlag?.value === "true" && onlyLegacyMocks || onlyUntouchedZeroCatalog) {
 				await db.movements.clear();
 				await db.products.clear();
 				await seedInitialCatalogInTransaction();
 				await db.meta.put({
 					key: "demoLoaded",
 					value: "false",
+					updatedAt: now
+				});
+			} else if (revision?.value === "real-stock-with-counts-2026-12-22") {
+				const catalog = buildStarterCatalog();
+				const cyan414 = await db.products.get("prod-hp-414a-cyn");
+				if (cyan414 && cyan414.description?.includes("confirm count")) await db.products.update("prod-hp-414a-cyn", {
+					description: "HP 414A series — shared by M480 and M479fdw",
+					updatedAt: now
+				});
+				const cyanMov = await db.movements.get("mov-opening-prod-hp-414a-cyn");
+				if (cyanMov && cyanMov.remarks?.includes("confirm if 3B")) await db.movements.update("mov-opening-prod-hp-414a-cyn", { remarks: "Initial opening stock count" });
+				for (const [id, label] of [
+					["prod-canon-075h-blk", "Canon 075H Black Toner Cartridge (High-Capacity)"],
+					["prod-canon-075h-cyn", "Canon 075H Cyan Toner Cartridge (High-Capacity)"],
+					["prod-canon-075h-mag", "Canon 075H Magenta Toner Cartridge (High-Capacity)"],
+					["prod-canon-075h-yel", "Canon 075H Yellow Toner Cartridge (High-Capacity)"]
+				]) {
+					const item = await db.products.get(id);
+					if (item && item.description?.includes("count pending")) await db.products.update(id, {
+						name: label,
+						description: "Canon CRG-075H high-capacity — out of stock",
+						updatedAt: now
+					});
+				}
+				const canon075Standard = catalog.products.filter((p) => p.id.startsWith("prod-canon-075-"));
+				for (const p of canon075Standard) {
+					const exists = await db.products.get(p.id);
+					const codeExists = await db.products.where("code").equalsIgnoreCase(p.code).first();
+					if (!exists && !codeExists) await db.products.add(p);
+				}
+			} else if (revision?.value === "real-stock-canon-075-2026-12-22") {
+				const allProducts = await db.products.toArray();
+				for (const p of allProducts) if (p.minStockThreshold !== 2) await db.products.update(p.id, {
+					minStockThreshold: 2,
+					updatedAt: now
+				});
+				await db.settings.put({
+					key: "defaultMinThreshold",
+					value: "2",
 					updatedAt: now
 				});
 			}
@@ -17409,18 +17478,22 @@ async function initializeDatabase() {
 		]);
 	});
 }
-function buildStarterCatalogProducts() {
-	const createdAt = `${getTodayLocal()}T00:00:00.000Z`;
-	const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-	return [
+function buildStarterCatalog() {
+	const today = getTodayLocal();
+	const compactDate = today.replace(/-/g, "");
+	const now = (/* @__PURE__ */ new Date()).toISOString();
+	const items = [
 		{
 			id: "prod-hp-206a-blk",
 			name: "HP 206A Black Toner Cartridge",
 			code: "W2110A",
 			inkType: "Toner Cartridge",
 			color: "Black",
+			compatiblePrinter: "HP Color LaserJet Pro MFP M283cdw (Credits)",
+			quantity: 2,
 			minStockThreshold: 2,
-			description: "HP 206A series — stock count to be entered"
+			description: "HP 206A series — Credits",
+			txSuffix: "206ABK"
 		},
 		{
 			id: "prod-hp-206a-cyn",
@@ -17428,8 +17501,11 @@ function buildStarterCatalogProducts() {
 			code: "W2111A",
 			inkType: "Toner Cartridge",
 			color: "Cyan",
+			compatiblePrinter: "HP Color LaserJet Pro MFP M283cdw (Credits)",
+			quantity: 2,
 			minStockThreshold: 2,
-			description: "HP 206A series — stock count to be entered"
+			description: "HP 206A series — Credits",
+			txSuffix: "206ACN"
 		},
 		{
 			id: "prod-hp-206a-yel",
@@ -17437,8 +17513,11 @@ function buildStarterCatalogProducts() {
 			code: "W2112A",
 			inkType: "Toner Cartridge",
 			color: "Yellow",
+			compatiblePrinter: "HP Color LaserJet Pro MFP M283cdw (Credits)",
+			quantity: 3,
 			minStockThreshold: 2,
-			description: "HP 206A series — stock count to be entered"
+			description: "HP 206A series — Credits",
+			txSuffix: "206AYL"
 		},
 		{
 			id: "prod-hp-206a-mag",
@@ -17446,8 +17525,11 @@ function buildStarterCatalogProducts() {
 			code: "W2113A",
 			inkType: "Toner Cartridge",
 			color: "Magenta",
+			compatiblePrinter: "HP Color LaserJet Pro MFP M283cdw (Credits)",
+			quantity: 1,
 			minStockThreshold: 2,
-			description: "HP 206A series — stock count to be entered"
+			description: "HP 206A series — Credits",
+			txSuffix: "206AMG"
 		},
 		{
 			id: "prod-hp-215a-blk",
@@ -17455,8 +17537,11 @@ function buildStarterCatalogProducts() {
 			code: "W2310A",
 			inkType: "Toner Cartridge",
 			color: "Black",
+			compatiblePrinter: "HP Color LaserJet Pro MFP M182nw (Comptabilite)",
+			quantity: 3,
 			minStockThreshold: 2,
-			description: "HP 215A series — stock count to be entered"
+			description: "HP 215A series — Comptabilite",
+			txSuffix: "215ABK"
 		},
 		{
 			id: "prod-hp-215a-cyn",
@@ -17464,8 +17549,11 @@ function buildStarterCatalogProducts() {
 			code: "W2311A",
 			inkType: "Toner Cartridge",
 			color: "Cyan",
+			compatiblePrinter: "HP Color LaserJet Pro MFP M182nw (Comptabilite)",
+			quantity: 2,
 			minStockThreshold: 2,
-			description: "HP 215A series — stock count to be entered"
+			description: "HP 215A series — Comptabilite",
+			txSuffix: "215ACN"
 		},
 		{
 			id: "prod-hp-215a-yel",
@@ -17473,8 +17561,11 @@ function buildStarterCatalogProducts() {
 			code: "W2312A",
 			inkType: "Toner Cartridge",
 			color: "Yellow",
+			compatiblePrinter: "HP Color LaserJet Pro MFP M182nw (Comptabilite)",
+			quantity: 3,
 			minStockThreshold: 2,
-			description: "HP 215A series — stock count to be entered"
+			description: "HP 215A series — Comptabilite",
+			txSuffix: "215AYL"
 		},
 		{
 			id: "prod-hp-215a-mag",
@@ -17482,8 +17573,11 @@ function buildStarterCatalogProducts() {
 			code: "W2313A",
 			inkType: "Toner Cartridge",
 			color: "Magenta",
+			compatiblePrinter: "HP Color LaserJet Pro MFP M182nw (Comptabilite)",
+			quantity: 3,
 			minStockThreshold: 2,
-			description: "HP 215A series — stock count to be entered"
+			description: "HP 215A series — Comptabilite",
+			txSuffix: "215AMG"
 		},
 		{
 			id: "prod-hp-414a-blk",
@@ -17491,8 +17585,11 @@ function buildStarterCatalogProducts() {
 			code: "W2020A",
 			inkType: "Toner Cartridge",
 			color: "Black",
+			compatiblePrinter: "HP Color LaserJet Enterprise MFP M480 (Importation & Bureau DG) / Pro MFP M479fdw (Call Center)",
+			quantity: 2,
 			minStockThreshold: 2,
-			description: "HP 414A series — stock count to be entered"
+			description: "HP 414A series — shared by M480 and M479fdw",
+			txSuffix: "414ABK"
 		},
 		{
 			id: "prod-hp-414a-cyn",
@@ -17500,8 +17597,11 @@ function buildStarterCatalogProducts() {
 			code: "W2021A",
 			inkType: "Toner Cartridge",
 			color: "Cyan",
+			compatiblePrinter: "HP Color LaserJet Enterprise MFP M480 (Importation & Bureau DG) / Pro MFP M479fdw (Call Center)",
+			quantity: 3,
 			minStockThreshold: 2,
-			description: "HP 414A series — stock count to be entered"
+			description: "HP 414A series — shared by M480 and M479fdw",
+			txSuffix: "414ACN"
 		},
 		{
 			id: "prod-hp-414a-yel",
@@ -17509,8 +17609,11 @@ function buildStarterCatalogProducts() {
 			code: "W2022A",
 			inkType: "Toner Cartridge",
 			color: "Yellow",
+			compatiblePrinter: "HP Color LaserJet Enterprise MFP M480 (Importation & Bureau DG) / Pro MFP M479fdw (Call Center)",
+			quantity: 4,
 			minStockThreshold: 2,
-			description: "HP 414A series — stock count to be entered"
+			description: "HP 414A series — shared by M480 and M479fdw",
+			txSuffix: "414AYL"
 		},
 		{
 			id: "prod-hp-414a-mag",
@@ -17518,8 +17621,11 @@ function buildStarterCatalogProducts() {
 			code: "W2023A",
 			inkType: "Toner Cartridge",
 			color: "Magenta",
+			compatiblePrinter: "HP Color LaserJet Enterprise MFP M480 (Importation & Bureau DG) / Pro MFP M479fdw (Call Center)",
+			quantity: 2,
 			minStockThreshold: 2,
-			description: "HP 414A series — stock count to be entered"
+			description: "HP 414A series — shared by M480 and M479fdw",
+			txSuffix: "414AMG"
 		},
 		{
 			id: "prod-hp-508a-blk",
@@ -17527,8 +17633,11 @@ function buildStarterCatalogProducts() {
 			code: "CF360A",
 			inkType: "Toner Cartridge",
 			color: "Black",
+			compatiblePrinter: "HP Color LaserJet Enterprise MFP M577 (Bureau DG Upstairs)",
+			quantity: 3,
 			minStockThreshold: 2,
-			description: "HP 508A series — stock count to be entered"
+			description: "HP 508A series — Bureau DG Upstairs",
+			txSuffix: "508ABK"
 		},
 		{
 			id: "prod-hp-508a-cyn",
@@ -17536,8 +17645,11 @@ function buildStarterCatalogProducts() {
 			code: "CF361A",
 			inkType: "Toner Cartridge",
 			color: "Cyan",
+			compatiblePrinter: "HP Color LaserJet Enterprise MFP M577 (Bureau DG Upstairs)",
+			quantity: 1,
 			minStockThreshold: 2,
-			description: "HP 508A series — stock count to be entered"
+			description: "HP 508A series — Bureau DG Upstairs",
+			txSuffix: "508ACN"
 		},
 		{
 			id: "prod-hp-508a-yel",
@@ -17545,8 +17657,11 @@ function buildStarterCatalogProducts() {
 			code: "CF362A",
 			inkType: "Toner Cartridge",
 			color: "Yellow",
+			compatiblePrinter: "HP Color LaserJet Enterprise MFP M577 (Bureau DG Upstairs)",
+			quantity: 1,
 			minStockThreshold: 2,
-			description: "HP 508A series — stock count to be entered"
+			description: "HP 508A series — Bureau DG Upstairs",
+			txSuffix: "508AYL"
 		},
 		{
 			id: "prod-hp-508a-mag",
@@ -17554,8 +17669,11 @@ function buildStarterCatalogProducts() {
 			code: "CF363A",
 			inkType: "Toner Cartridge",
 			color: "Magenta",
+			compatiblePrinter: "HP Color LaserJet Enterprise MFP M577 (Bureau DG Upstairs)",
+			quantity: 1,
 			minStockThreshold: 2,
-			description: "HP 508A series — stock count to be entered"
+			description: "HP 508A series — Bureau DG Upstairs",
+			txSuffix: "508AMG"
 		},
 		{
 			id: "prod-hp-58a-blk",
@@ -17563,17 +17681,24 @@ function buildStarterCatalogProducts() {
 			code: "CF258A",
 			inkType: "Toner Cartridge",
 			color: "Black",
+			compatiblePrinter: "HP LaserJet Pro MFP M428fdw (HR Office)",
+			quantity: 2,
 			minStockThreshold: 2,
-			description: "HP 58A Black only — stock count to be entered"
+			description: "HP 58A Black only — HR Office",
+			txSuffix: "58ABK0"
 		},
 		{
 			id: "prod-2822a-blk",
-			name: "2822A Black Toner Cartridge",
-			code: "2822A",
+			name: "Toshiba T-2822U Black Toner Cartridge",
+			code: "T-2822U",
 			inkType: "Toner Cartridge",
 			color: "Black",
+			compatiblePrinter: "Toshiba e-STUDIO 2822AF (Reception) / 2822AM (Caisse, Depot HQ, Depot5)",
+			quantity: 5,
 			minStockThreshold: 2,
-			description: "Black only — confirm exact OEM SKU / brand when updating printer model"
+			description: "Black toner for 4 Toshiba e-STUDIO printers (2 + 3 opening count)",
+			openingRemarks: "Opening stock count (2 + 3 = 5 units)",
+			txSuffix: "T2822U"
 		},
 		{
 			id: "prod-hp-664-blk",
@@ -17581,8 +17706,11 @@ function buildStarterCatalogProducts() {
 			code: "664-BK",
 			inkType: "Ink Cartridge",
 			color: "Black",
+			compatiblePrinter: "HP Ink Advantage DeskJet 5275 (Mme Anglade)",
+			quantity: 0,
 			minStockThreshold: 2,
-			description: "HP 664 Black ink cartridge — stock count to be entered"
+			description: "HP 664 Black — out of stock, reorder needed",
+			txSuffix: "664BLK"
 		},
 		{
 			id: "prod-hp-664-tri",
@@ -17590,67 +17718,152 @@ function buildStarterCatalogProducts() {
 			code: "664-TC",
 			inkType: "Ink Cartridge",
 			color: "Tri-Color",
+			compatiblePrinter: "HP Ink Advantage DeskJet 5275 (Mme Anglade)",
+			quantity: 2,
 			minStockThreshold: 2,
-			description: "HP 664 Tri-Color ink cartridge — stock count to be entered"
+			description: "HP 664 Tri-Color — Mme Anglade",
+			txSuffix: "664TRI"
 		},
 		{
 			id: "prod-canon-075h-blk",
-			name: "Canon 075H Black Toner Cartridge",
+			name: "Canon 075H Black Toner Cartridge (High-Capacity)",
 			code: "6369C001",
 			inkType: "Toner Cartridge",
 			color: "Black",
+			compatiblePrinter: "Canon Color imageCLASS MF665Cdw (Bureau Controle)",
+			quantity: 0,
 			minStockThreshold: 2,
-			description: "Canon CRG-075H high-capacity — stock count to be entered"
+			description: "Canon CRG-075H high-capacity (~3,500 pages) — out of stock",
+			txSuffix: "075HBK"
 		},
 		{
 			id: "prod-canon-075h-cyn",
-			name: "Canon 075H Cyan Toner Cartridge",
+			name: "Canon 075H Cyan Toner Cartridge (High-Capacity)",
 			code: "6368C001",
 			inkType: "Toner Cartridge",
 			color: "Cyan",
+			compatiblePrinter: "Canon Color imageCLASS MF665Cdw (Bureau Controle)",
+			quantity: 0,
 			minStockThreshold: 2,
-			description: "Canon CRG-075H high-capacity — stock count to be entered"
+			description: "Canon CRG-075H high-capacity (~2,500 pages) — out of stock",
+			txSuffix: "075HCN"
 		},
 		{
 			id: "prod-canon-075h-mag",
-			name: "Canon 075H Magenta Toner Cartridge",
+			name: "Canon 075H Magenta Toner Cartridge (High-Capacity)",
 			code: "6367C001",
 			inkType: "Toner Cartridge",
 			color: "Magenta",
+			compatiblePrinter: "Canon Color imageCLASS MF665Cdw (Bureau Controle)",
+			quantity: 0,
 			minStockThreshold: 2,
-			description: "Canon CRG-075H high-capacity — stock count to be entered"
+			description: "Canon CRG-075H high-capacity (~2,500 pages) — out of stock",
+			txSuffix: "075HMG"
 		},
 		{
 			id: "prod-canon-075h-yel",
-			name: "Canon 075H Yellow Toner Cartridge",
+			name: "Canon 075H Yellow Toner Cartridge (High-Capacity)",
 			code: "6366C001",
 			inkType: "Toner Cartridge",
 			color: "Yellow",
+			compatiblePrinter: "Canon Color imageCLASS MF665Cdw (Bureau Controle)",
+			quantity: 0,
 			minStockThreshold: 2,
-			description: "Canon CRG-075H high-capacity — stock count to be entered"
+			description: "Canon CRG-075H high-capacity (~2,500 pages) — out of stock",
+			txSuffix: "075HYL"
+		},
+		{
+			id: "prod-canon-075-blk",
+			name: "Canon 075 Black Toner Cartridge (Standard)",
+			code: "6365C001",
+			inkType: "Toner Cartridge",
+			color: "Black",
+			compatiblePrinter: "Canon Color imageCLASS MF665Cdw (Bureau Controle)",
+			quantity: 0,
+			minStockThreshold: 2,
+			description: "Canon CRG-075 standard capacity (~1,400 pages) — count pending",
+			txSuffix: "075SBK"
+		},
+		{
+			id: "prod-canon-075-cyn",
+			name: "Canon 075 Cyan Toner Cartridge (Standard)",
+			code: "6364C001",
+			inkType: "Toner Cartridge",
+			color: "Cyan",
+			compatiblePrinter: "Canon Color imageCLASS MF665Cdw (Bureau Controle)",
+			quantity: 0,
+			minStockThreshold: 2,
+			description: "Canon CRG-075 standard capacity (~1,300 pages) — count pending",
+			txSuffix: "075SCN"
+		},
+		{
+			id: "prod-canon-075-mag",
+			name: "Canon 075 Magenta Toner Cartridge (Standard)",
+			code: "6363C001",
+			inkType: "Toner Cartridge",
+			color: "Magenta",
+			compatiblePrinter: "Canon Color imageCLASS MF665Cdw (Bureau Controle)",
+			quantity: 0,
+			minStockThreshold: 2,
+			description: "Canon CRG-075 standard capacity (~1,300 pages) — count pending",
+			txSuffix: "075SMG"
+		},
+		{
+			id: "prod-canon-075-yel",
+			name: "Canon 075 Yellow Toner Cartridge (Standard)",
+			code: "6362C001",
+			inkType: "Toner Cartridge",
+			color: "Yellow",
+			compatiblePrinter: "Canon Color imageCLASS MF665Cdw (Bureau Controle)",
+			quantity: 0,
+			minStockThreshold: 2,
+			description: "Canon CRG-075 standard capacity (~1,300 pages) — count pending",
+			txSuffix: "075SYL"
 		}
-	].map((item) => ({
-		id: item.id,
-		name: item.name,
-		code: item.code,
-		inkType: item.inkType,
-		color: item.color,
-		compatiblePrinter: "Pending printer model",
-		unit: "cartridge",
-		currentQuantity: 0,
-		minStockThreshold: item.minStockThreshold,
-		description: item.description,
-		active: true,
-		createdAt,
-		updatedAt
-	}));
+	];
+	return {
+		products: items.map((item) => ({
+			id: item.id,
+			name: item.name,
+			code: item.code,
+			inkType: item.inkType,
+			color: item.color,
+			compatiblePrinter: item.compatiblePrinter,
+			unit: "cartridge",
+			currentQuantity: item.quantity,
+			minStockThreshold: item.minStockThreshold,
+			description: item.description,
+			active: true,
+			createdAt: `${today}T00:00:00.000Z`,
+			updatedAt: now
+		})),
+		movements: items.filter((item) => item.quantity > 0).map((item) => ({
+			id: `mov-opening-${item.id}`,
+			txId: `RCV-${compactDate}-${item.txSuffix}`,
+			productId: item.id,
+			productName: item.name,
+			productCode: item.code,
+			type: "receive",
+			quantity: item.quantity,
+			previousBalance: 0,
+			newBalance: item.quantity,
+			date: today,
+			party: "Opening Stock Balance",
+			referenceNumber: "OPENING",
+			remarks: item.openingRemarks ?? "Initial opening stock count",
+			clientRequestId: `opening-init-${item.id}`,
+			createdAt: now
+		}))
+	};
 }
 /**
-* Seed the user's starting 24-cartridge catalog with zero quantities inside an active tx.
+* Seed the user's real 24-cartridge catalog and consistent opening stock movements inside an active tx.
 */
 async function seedInitialCatalogInTransaction() {
 	if (await db.products.count() > 0) return;
-	await db.products.bulkAdd(buildStarterCatalogProducts());
+	const { products, movements } = buildStarterCatalog();
+	await db.products.bulkAdd(products);
+	if (movements.length > 0) await db.movements.bulkAdd(movements);
 }
 async function loadDemoData() {
 	await db.transaction("rw", [db.products, db.meta], async () => {
@@ -18593,7 +18806,7 @@ var __vitePreload = function preload(baseModule, deps, importerUrl) {
 	});
 };
 // node_modules/@capacitor/app/dist/esm/index.js
-var App$1 = registerPlugin("App", { web: () => __vitePreload(() => import("./web-D4-mQjjn.js").then((m) => new m.AppWeb()), []) });
+var App$1 = registerPlugin("App", { web: () => __vitePreload(() => import("./web-C1Nsrt70.js").then((m) => new m.AppWeb()), []) });
 // node_modules/@capacitor/status-bar/dist/esm/definitions.js
 var Style;
 (function(Style) {
@@ -19363,10 +19576,10 @@ var Encoding;
 	Encoding["UTF16"] = "utf16";
 })(Encoding || (Encoding = {}));
 // node_modules/@capacitor/filesystem/dist/esm/index.js
-var Filesystem = registerPlugin("Filesystem", { web: () => __vitePreload(() => import("./web-B-vJmk6B.js").then((m) => new m.FilesystemWeb()), []) });
+var Filesystem = registerPlugin("Filesystem", { web: () => __vitePreload(() => import("./web-CvfDVt7u.js").then((m) => new m.FilesystemWeb()), []) });
 f();
 // node_modules/@capacitor/share/dist/esm/index.js
-var Share = registerPlugin("Share", { web: () => __vitePreload(() => import("./web-KKJxbPZL.js").then((m) => new m.ShareWeb()), []) });
+var Share = registerPlugin("Share", { web: () => __vitePreload(() => import("./web-B_m85fCL.js").then((m) => new m.ShareWeb()), []) });
 // src/types/inventory.ts
 var INK_TYPES = [
 	"Ink Cartridge",
@@ -20230,7 +20443,7 @@ function BackupSettingsView({ productCount, movementCount, settings, lastBackupA
 			await onLoadDemoData();
 			setBackupNotice({
 				tone: "success",
-				text: "Starter cartridge catalog (24 items, quantity 0) loaded."
+				text: "Starter catalog (28 products with opening balances) loaded."
 			});
 		} finally {
 			setLoadingDemo(false);
